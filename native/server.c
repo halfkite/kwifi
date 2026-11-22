@@ -17,6 +17,7 @@
 #include <string.h>
 #include <stdarg.h>
 #include <time.h>
+#include <tlhelp32.h>
 
 #include "embedded.h"
 #include "version.h"
@@ -840,9 +841,52 @@ static int helper_alive(void)
     return 0;
 }
 
+/* A previous run, a crash or a double start can leave ttlfix.exe behind. It is
+   ours, it is in our data folder, and two of them split packet delivery. */
+static void helper_kill_strays(void)
+{
+    wchar_t want[MAX_PATH * 2];
+    _snwprintf(want, MAX_PATH * 2, L"%s\\ttlfix.exe", g_dataDir);
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+
+    PROCESSENTRY32W pe;
+    ZeroMemory(&pe, sizeof(pe));
+    pe.dwSize = sizeof(pe);
+
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, L"ttlfix.exe") != 0) continue;
+            if (pe.th32ProcessID == g_helperPid) continue;
+
+            HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                                    FALSE, pe.th32ProcessID);
+            if (!h) continue;
+
+            /* only kill the copy from our own folder */
+            wchar_t path[MAX_PATH * 2] = {0};
+            DWORD size = MAX_PATH * 2;
+            if (QueryFullProcessImageNameW(h, 0, path, &size) &&
+                _wcsicmp(path, want) == 0) {
+                TerminateProcess(h, 0);
+                log_add(0, "清理残留数据面进程 (PID %lu)", (unsigned long)pe.th32ProcessID);
+            }
+            CloseHandle(h);
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+}
+
 static void helper_start(void)
 {
     if (helper_alive()) return;
+
+    /* two ttlfix processes each hold their own WinDivert handle for the same
+       filter, so the kernel hands every packet to only one of them and each sees
+       about half the traffic. Rules then look like they work intermittently.
+       Kill any leftover helper before starting a new one. */
+    helper_kill_strays();
 
     wchar_t exe[MAX_PATH * 2], conf[MAX_PATH * 2], stats[MAX_PATH * 2];
     _snwprintf(exe, MAX_PATH * 2, L"%s\\ttlfix.exe", g_dataDir);

@@ -919,10 +919,15 @@ $('#quitBtn').addEventListener('click', async () => {
 });
 
 // live updates
+// the server sends the same envelope as /api/status: { ok, data: {...} }. The old
+// handler tested `s.ts`, which lives at s.data.ts, so render() was never called
+// and the page stayed frozen at whatever the first poll returned - a device that
+// connected afterwards never appeared.
 const es = new EventSource('/api/events');
 es.onmessage = (ev) => {
   try {
-    const s = JSON.parse(ev.data);
+    const m = JSON.parse(ev.data);
+    const s = m && m.data ? m.data : m;
     if (s && s.ts) render(s);
   } catch {}
 };
