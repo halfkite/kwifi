@@ -274,6 +274,13 @@ typedef struct {
     int upMbps, downMbps;
     long long firstSeen, lastSeen;
     long long drops;      /* packets the data plane dropped for this client */
+
+    /* live throughput, derived from the helper's cumulative byte counters the
+       same way S.inBps/S.outBps are derived from the uplink counters */
+    double upBytes, downBytes;    /* last cumulative reading from ttlfix */
+    long long upBps, downBps;     /* smoothed bytes per second */
+    DWORD lastStatTick;
+
     int used;
 } device_t;
 
@@ -997,10 +1004,37 @@ static void helper_read_stats(void)
                     obj[n] = 0;
                     int blocked = j_get_int(obj, "blocked", 0);
                     double drops = j_get_num(obj, "drops", 0);
+                    double up = j_get_num(obj, "up", 0);
+                    double down = j_get_num(obj, "down", 0);
+                    DWORD now = GetTickCount();
                     for (int k = 0; k < S.devCount; k++) {
                         if (_stricmp(S.dev[k].ip, ip) == 0) {
                             if (blocked) S.dev[k].blocked = 1;
                             S.dev[k].drops = (long long)drops;
+
+                            /* turn the cumulative byte count into a rate. Only
+                               differencing a previous reading of the same helper
+                               lifetime is meaningful, so the first sample just
+                               records the baseline. A counter that went backwards
+                               means the helper restarted (or its client entry was
+                               cleared), so re-baseline instead of showing a spike. */
+                            device_t *d = &S.dev[k];
+                            DWORD dt = now - d->lastStatTick;
+                            if (d->lastStatTick && dt >= 200 && dt < 10000 &&
+                                up >= d->upBytes && down >= d->downBytes) {
+                                double secs = dt / 1000.0;
+                                /* a little smoothing keeps the number readable
+                                   when the UI refreshes faster than the helper */
+                                long long nu = (long long)((up - d->upBytes) / secs);
+                                long long nd = (long long)((down - d->downBytes) / secs);
+                                d->upBps = d->upBps * 2 / 5 + nu * 3 / 5;
+                                d->downBps = d->downBps * 2 / 5 + nd * 3 / 5;
+                                if (d->upBps < 0) d->upBps = 0;
+                                if (d->downBps < 0) d->downBps = 0;
+                            }
+                            d->upBytes = up;
+                            d->downBytes = down;
+                            d->lastStatTick = now;
                         }
                     }
                     p = j_skip_ws(ve);
@@ -1167,6 +1201,9 @@ static void build_status(sb *b)
                     d && d->blocked ? "true" : "false");
             sb_putf(b, ",\"upMbps\":%d,\"downMbps\":%d", d ? d->upMbps : 0, d ? d->downMbps : 0);
             sb_putf(b, ",\"upKbps\":%d,\"downKbps\":%d", d ? d->upMbps * 1000 : 0, d ? d->downMbps * 1000 : 0);
+            /* real measured throughput; the UI shows this next to the name */
+            sb_putf(b, ",\"upBps\":%lld,\"downBps\":%lld",
+                    d ? d->upBps : 0LL, d ? d->downBps : 0LL);
             sb_puts(b, ",\"online\":true");
             sb_putf(b, ",\"drops\":%lld", d ? d->drops : 0);
             sb_putf(b, ",\"lastSeen\":%lld", d ? d->lastSeen : 0);
@@ -1203,6 +1240,7 @@ static void build_status(sb *b)
         sb_putf(b, ",\"prio\":%d,\"blocked\":%s,\"upMbps\":%d,\"downMbps\":%d",
                 d->prio, d->blocked ? "true" : "false", d->upMbps, d->downMbps);
         sb_putf(b, ",\"upKbps\":%d,\"downKbps\":%d", d->upMbps * 1000, d->downMbps * 1000);
+        sb_puts(b, ",\"upBps\":0,\"downBps\":0");
         sb_puts(b, ",\"online\":false");
         sb_putf(b, ",\"lastSeen\":%lld", d->lastSeen);
         if (d->aliasTo[0]) { sb_puts(b, ",\"aliasTo\":"); sb_json_str(b, d->aliasTo); }
