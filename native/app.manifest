@@ -3,14 +3,15 @@
   <assemblyIdentity
       type="win32"
       name="kwifi.hotspot.console"
-      version="0.6.0.0"
+      version="0.7.0.0"
       processorArchitecture="amd64" />
 
   <description>kwifi hotspot console</description>
 
   <!--
-    asInvoker: the program raises itself with "runas" only when it has to touch
-    the hotspot, so a normal start never triggers a UAC prompt.
+    asInvoker: normal launches stay quiet; enabling zero-confirmation autostart
+    registers a HighestAvailable logon task (\KwifiAutoStart) once so boot
+    launches start elevated with zero UAC prompts.
   -->
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>

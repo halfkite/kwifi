@@ -139,13 +139,13 @@
     <section class="card settings-card">
       <div class="card-head">
         <h2>程序设置</h2>
-        <span class="badge badge-soft">HKCU · Run</span>
+        <span id="autostartBadge" class="badge badge-soft">未启用</span>
       </div>
 
       <label class="switch-row">
         <span class="switch-copy">
-          <b>开机自启</b>
-          <small>登录后自动驻留右下角托盘，不弹出界面窗口</small>
+          <b>开机自启（免确认）</b>
+          <small>登录后通过 Windows 计划任务以管理员静默启动到托盘，开机无需再点 UAC 确认</small>
         </span>
         <input type="checkbox" id="tAutostart" class="switch" />
       </label>
@@ -153,31 +153,27 @@
       <label class="switch-row">
         <span class="switch-copy">
           <b>开机自启热点</b>
-          <small>启动后自动开启热点，连接设备即可上网</small>
+          <small>程序启动后自动开启热点，配合「开机自启」实现开机全自动开热点</small>
         </span>
         <input type="checkbox" id="tAutoHotspot" class="switch" />
       </label>
 
-      <div class="settings-detail">
-        <span class="section-label">后台服务</span>
-        <dl class="kv kv-list">
-          <div><dt>状态</dt><dd id="svcState">未安装</dd></div>
-          <div><dt>装好后</dt><dd>热点在后台运行，界面不再需要管理员</dd></div>
-        </dl>
-        <div class="svc-actions">
-          <button id="svcInstall" class="btn" type="button">安装服务</button>
-          <button id="svcRemove" class="btn btn-ghost" type="button" hidden>卸载服务</button>
-        </div>
+      <div id="autostartActionBox" class="autostart-action" hidden>
+        <span id="autostartActionMsg" class="small"></span>
+        <button id="autostartActionBtn" class="btn btn-primary small" type="button">立即升级</button>
+      </div>
 
+      <div class="settings-detail">
         <span class="section-label">启动详情</span>
         <dl class="kv kv-list">
-          <div><dt>写入位置</dt><dd>注册表 Run 项</dd></div>
-          <div><dt>登录后</dt><dd>托盘常驻</dd></div>
-          <div><dt>兜底方案</dt><dd>启动文件夹</dd></div>
+          <div><dt>自启方式</dt><dd id="asMethod">未启用</dd></div>
+          <div><dt>登录后行为</dt><dd id="asBehavior">仅手动启动</dd></div>
+          <div><dt>开机确认次数</dt><dd id="asPrompts">—</dd></div>
         </dl>
 
         <span class="section-label">运行信息</span>
         <dl class="kv kv-list">
+          <div><dt>权限状态</dt><dd id="permState">—</dd></div>
           <div><dt>版本</dt><dd id="appVer">—</dd></div>
           <div><dt>监听地址</dt><dd id="listenAddr">127.0.0.1:17899</dd></div>
           <div><dt>数据面</dt><dd id="dpState">未启动</dd></div>
@@ -185,7 +181,7 @@
         </dl>
       </div>
 
-      <p class="hint" id="autostartHint">默认关闭。开启后会写入注册表 Run 项，不会创建计划任务。</p>
+      <p class="hint" id="autostartHint">开启自启只需授权一次；此后每次开机均直接静默启动，不再弹出任何确认框。</p>
     </section>
 
   </div>

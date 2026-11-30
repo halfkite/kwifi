@@ -969,11 +969,49 @@ html[data-theme="dark"] .banner {
 html[data-theme="dark"] .banner-text b { color: #fcd34d; }
 html[data-theme="dark"] .banner-text small { color: #fbbf24; }
 
-/* ---------- v19: backend-service block in the settings card ---------- */
-.svc-actions { display: flex; gap: 8px; margin-top: 10px; }
-.svc-actions .btn { flex: 0 0 auto; }
-.svc-actions .btn[hidden] { display: none; }
-.settings-card .kv-list dd#svcState { font-weight: 600; }
+/* ---------- v19: action buttons & autostart upgrade box ---------- */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 34px;
+  padding: 0 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--stroke);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.16s ease, border-color 0.16s ease, filter 0.16s ease;
+}
+.btn:hover { background: var(--hover); border-color: var(--stroke-strong); }
+.btn:disabled { opacity: 0.55; cursor: progress; }
+.btn.small { height: 28px; padding: 0 10px; font-size: 12px; }
+.btn-primary {
+  border: 0;
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  color: #fff;
+  box-shadow: 0 6px 16px rgba(47, 107, 255, 0.24);
+}
+.btn-primary:hover { filter: brightness(1.06); background: linear-gradient(135deg, var(--accent), var(--accent-2)); }
+.btn-ghost { background: transparent; }
+
+.autostart-action {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+.autostart-action[hidden] { display: none; }
+.autostart-action .small { line-height: 1.45; }
 
 /* ---------- v20: unavailable data plane is called out ---------- */
 .warn-text { color: #b45309; font-weight: 600; }

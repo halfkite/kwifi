@@ -30,6 +30,14 @@ const el = {
   tTtl: $('#tTtl'),
   tAutostart: $('#tAutostart'),
   tAutoHotspot: $('#tAutoHotspot'),
+  autostartBadge: $('#autostartBadge'),
+  autostartActionBox: $('#autostartActionBox'),
+  autostartActionMsg: $('#autostartActionMsg'),
+  autostartActionBtn: $('#autostartActionBtn'),
+  asMethod: $('#asMethod'),
+  asBehavior: $('#asBehavior'),
+  asPrompts: $('#asPrompts'),
+  permState: $('#permState'),
   autostartHint: $('#autostartHint'),
   adminBanner: $('#adminBanner'),
   elevateBtn: $('#elevateBtn'),
@@ -45,6 +53,7 @@ const el = {
   dHint: $('#dHint'),
   doctorDialog: $('#doctorDialog'),
   doctorOut: $('#doctorOut'),
+  doctorCopy: $('#doctorCopy'),
 };
 
 let status = null;
@@ -53,7 +62,7 @@ let editingMac = null;
 
 const BAND_LABEL = { auto: '自动', '2.4': '2.4 GHz', '5': '5 GHz' };
 const PRIO_LABEL = { 1: 'P1 · 最高', 2: 'P2', 3: 'P3 · 默认', 4: 'P4', 5: 'P5 · 最低' };
-const APP_VERSION = '3';
+const APP_VERSION = '4';
 
 function showStaleBanner(show) {
   const b = document.getElementById('staleBanner');
@@ -63,7 +72,7 @@ function showStaleBanner(show) {
 async function checkBackend() {
   try {
     const r = await fetch('/api/health', { cache: 'no-store' }).then((x) => x.json());
-    const stale = r.version !== APP_VERSION;
+    const stale = (r.api || r.version) !== APP_VERSION;
     showStaleBanner(stale);
     return !stale;
   } catch {
@@ -567,6 +576,7 @@ function render(s) {
   paintDataPlane(Boolean(s.dataplane));
   const av = $('#appVer');
   if (av && s.appVersion) av.textContent = s.appVersion;
+  if (el.permState) el.permState.textContent = s.admin ? '管理员' : '普通用户';
   if (el.ttlTag) {
     el.ttlTag.textContent = ttlState === 'active' ? '运行中' : ttlState === 'ready' ? '已就绪' : '未安装';
     el.ttlTag.style.opacity = ttlState === 'missing' ? '0.5' : '1';
@@ -594,7 +604,7 @@ async function toggleHotspot() {
   if (busy) return;
   const on = Boolean(status?.active);
   if (!status?.admin) {
-    toast('需要管理员权限：请用“以管理员身份运行”启动', true);
+    toast('需要管理员权限：请点击上方「授予管理员权限」按钮', true);
     return;
   }
 
@@ -630,7 +640,7 @@ el.themeBtn.addEventListener('click', () => {
 el.restartBtn.addEventListener('click', async () => {
   if (busy) return;
   if (!status?.admin) {
-    toast('需要管理员权限：请用“以管理员身份运行”启动', true);
+    toast('需要管理员权限：请点击上方「授予管理员权限」按钮', true);
     return;
   }
   busy = true;
@@ -665,51 +675,133 @@ el.tIpv6.addEventListener('change', saveStealth);
 el.tMcast.addEventListener('change', saveStealth);
 el.tTtl.addEventListener('change', saveStealth);
 
-// ---------------- autostart (HKCU Run) ----------------
+// ---------------- autostart (Task Scheduler \KwifiAutoStart) ----------------
 
-function autostartHintText(enabled, command, method) {
-  if (!enabled) return '默认关闭。开启后会写入注册表 Run 项，不会创建计划任务。';
-  if (method === 'startup') {
-    return `已启用（注册表写入被系统拦截，已改用「启动」文件夹快捷方式）：${command || ''}`;
+let lastAutostart = null;
+
+function updateBehaviorText() {
+  if (!el.asBehavior) return;
+  const asOn = Boolean(el.tAutostart?.checked);
+  const hsOn = Boolean(el.tAutoHotspot?.checked);
+  if (!asOn) {
+    el.asBehavior.textContent = '仅手动启动';
+  } else if (hsOn) {
+    el.asBehavior.textContent = '托盘常驻 + 自动开热点';
+  } else {
+    el.asBehavior.textContent = '仅托盘常驻';
   }
-  return `已启用：${command || '注册表 Run 项'}`;
+}
+
+function renderAutostart(data) {
+  lastAutostart = data || {};
+  const enabled = Boolean(data?.enabled);
+  const method = data?.method || 'none';
+  const pathMatch = Boolean(data?.pathMatch);
+  const legacyFound = Boolean(data?.legacyFound);
+  const accessDenied = Boolean(data?.accessDenied);
+
+  if (el.tAutostart) el.tAutostart.checked = enabled;
+
+  if (el.autostartBadge) {
+    if (method === 'task' && pathMatch) {
+      el.autostartBadge.textContent = '计划任务 · 免 UAC';
+      el.autostartBadge.className = 'badge badge-ok';
+    } else if (method === 'task') {
+      el.autostartBadge.textContent = '路径已变更';
+      el.autostartBadge.className = 'badge badge-warn';
+    } else if (method === 'legacy_run' || method === 'legacy_startup') {
+      el.autostartBadge.textContent = '旧版自启 · 需升级';
+      el.autostartBadge.className = 'badge badge-warn';
+    } else if (accessDenied) {
+      el.autostartBadge.textContent = '需要提权查看';
+      el.autostartBadge.className = 'badge badge-warn';
+    } else {
+      el.autostartBadge.textContent = '未启用';
+      el.autostartBadge.className = 'badge badge-soft';
+    }
+  }
+
+  if (el.asMethod) {
+    if (method === 'task') el.asMethod.textContent = '计划任务 \\KwifiAutoStart';
+    else if (method === 'legacy_run') el.asMethod.textContent = '旧版注册表 Run（需升级）';
+    else if (method === 'legacy_startup') el.asMethod.textContent = '旧版启动文件夹（需升级）';
+    else el.asMethod.textContent = '未启用';
+  }
+
+  if (el.asPrompts) {
+    if (method === 'task' && pathMatch) el.asPrompts.textContent = '0 次（静默提权）';
+    else if (method === 'legacy_run' || method === 'legacy_startup') el.asPrompts.textContent = '每次开机弹窗（旧方式）';
+    else if (method === 'task') el.asPrompts.textContent = '路径不一致，建议更新';
+    else el.asPrompts.textContent = '—';
+  }
+
+  if (el.autostartActionBox) {
+    if (method === 'legacy_run' || method === 'legacy_startup') {
+      el.autostartActionBox.hidden = false;
+      el.autostartActionMsg.textContent = '检测到旧版自启项，开机仍会弹窗确认，建议一键升级为免确认计划任务。';
+      el.autostartActionBtn.textContent = '升级为免确认自启';
+    } else if (method === 'task' && !pathMatch) {
+      el.autostartActionBox.hidden = false;
+      el.autostartActionMsg.textContent = '当前程序位置与计划任务记录不一致，点击更新可避免启动旧文件。';
+      el.autostartActionBtn.textContent = '更新自启程序路径';
+    } else if (method === 'task' && legacyFound) {
+      el.autostartActionBox.hidden = false;
+      el.autostartActionMsg.textContent = '检测到残留的旧版自启/服务项，点击清理避免重复启动。';
+      el.autostartActionBtn.textContent = '清理残留项';
+    } else {
+      el.autostartActionBox.hidden = true;
+    }
+  }
+
+  if (el.autostartHint) {
+    if (method === 'task' && pathMatch) {
+      el.autostartHint.textContent = `已启用免确认自启：${data.command || '计划任务 \\KwifiAutoStart'}。此后每次开机直接以管理员驻留托盘，无需任何确认。`;
+    } else if (method === 'legacy_run' || method === 'legacy_startup') {
+      el.autostartHint.textContent = `当前仍使用旧版自启（${data.command || ''}），点击上方「升级为免确认自启」即可彻底消除开机弹窗。`;
+    } else if (accessDenied) {
+      el.autostartHint.textContent = '当前为普通用户权限，无法读取系统计划任务详情；开启或点击上方「授予管理员权限」后可查看和修改。';
+    } else {
+      el.autostartHint.textContent = '开启自启只需授权一次；此后每次开机均直接静默启动，不再弹出任何确认框。';
+    }
+  }
+
+  updateBehaviorText();
 }
 
 async function loadAutostart() {
   try {
     const r = await api('/api/autostart');
     if (!r.ok) return;
-    el.tAutostart.checked = Boolean(r.data?.enabled);
-    el.autostartHint.textContent = autostartHintText(Boolean(r.data?.enabled), r.data?.command, r.data?.method);
+    renderAutostart(r.data);
   } catch {}
 }
 
-el.tAutostart.addEventListener('change', async () => {
-  const want = el.tAutostart.checked;
-  el.tAutostart.disabled = true;
+async function applyAutostart(want, btn) {
+  if (el.tAutostart) el.tAutostart.disabled = true;
+  if (btn) btn.disabled = true;
   try {
     const r = await api('/api/autostart', {
       method: 'POST',
       body: JSON.stringify({ enabled: want }),
     });
     if (!r.ok) {
-      el.tAutostart.checked = !want;
+      if (el.tAutostart && lastAutostart) el.tAutostart.checked = Boolean(lastAutostart.enabled);
       toast(r.error || '设置失败', true);
-      if (r.command) {
-        el.autostartHint.textContent =
-          `自动写入被拒绝。可手动在注册表 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run 新建字符串值 Kwifi，内容：${r.command}`;
-      }
     } else {
-      toast(want ? '已开启开机自启（登录后驻留托盘）' : '已关闭开机自启');
-      el.autostartHint.textContent = autostartHintText(want, r.data?.command, r.data?.method);
+      renderAutostart(r.data);
+      toast(want ? '已开启免确认开机自启（开机直接静默运行）' : '已关闭开机自启并清理残留项');
     }
   } catch (e) {
-    el.tAutostart.checked = !want;
+    if (el.tAutostart && lastAutostart) el.tAutostart.checked = Boolean(lastAutostart.enabled);
     toast(e.message, true);
   } finally {
-    el.tAutostart.disabled = false;
+    if (el.tAutostart) el.tAutostart.disabled = false;
+    if (btn) btn.disabled = false;
   }
-});
+}
+
+el.tAutostart?.addEventListener('change', () => applyAutostart(el.tAutostart.checked, null));
+el.autostartActionBtn?.addEventListener('click', () => applyAutostart(true, el.autostartActionBtn));
 
 loadAutostart();
 
@@ -718,7 +810,10 @@ loadAutostart();
 async function loadAutoHotspot() {
   try {
     const r = await api('/api/config');
-    if (r.ok && r.data) el.tAutoHotspot.checked = Boolean(r.data.autoHotspot);
+    if (r.ok && r.data) {
+      el.tAutoHotspot.checked = Boolean(r.data.autoHotspot);
+      updateBehaviorText();
+    }
   } catch {}
 }
 
@@ -734,7 +829,12 @@ el.tAutoHotspot.addEventListener('change', async () => {
       el.tAutoHotspot.checked = !want;
       toast(r.error || '设置失败', true);
     } else {
-      toast(want ? '已开启：下次启动自动开热点' : '已关闭自动开热点');
+      updateBehaviorText();
+      if (want && !el.tAutostart?.checked) {
+        toast('已开启自动开热点；请同时开启上方「开机自启（免确认）」以便开机生效');
+      } else {
+        toast(want ? '已开启：开机启动后自动开热点' : '已关闭自动开热点');
+      }
     }
   } catch (e) {
     el.tAutoHotspot.checked = !want;
@@ -754,6 +854,7 @@ async function refreshAdmin() {
     if (!r.ok) return;
     const admin = Boolean(r.data?.admin);
     if (el.adminBanner) el.adminBanner.hidden = admin;
+    if (el.permState) el.permState.textContent = admin ? '管理员' : '普通用户';
     document.body.classList.toggle('is-admin', admin);
   } catch {}
 }
@@ -786,67 +887,6 @@ el.doctorCopy?.addEventListener('click', async () => {
   }
 });
 
-// ---------------- backend as a Windows service ----------------
-// Installing the service is the one action that needs admin; once it is running
-// the interface never asks for elevation again.
-
-async function loadService() {
-  try {
-    const r = await api('/api/service');
-    if (!r.ok) return;
-    const { installed, running } = r.data || {};
-    el.svcState.textContent = !installed
-      ? '未安装'
-      : running
-        ? '已安装，运行中'
-        : '已安装，未运行';
-    el.svcInstall.hidden = Boolean(installed);
-    el.svcRemove.hidden = !installed;
-  } catch {}
-}
-
-async function setService(action) {
-  const btn = action === 'install' ? el.svcInstall : el.svcRemove;
-  const label = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = '处理中…';
-  try {
-    const r = await api('/api/service', {
-      method: 'POST',
-      body: JSON.stringify({ action }),
-    });
-    if (r.ok) {
-      toast(action === 'install' ? '服务已安装并在后台运行' : '服务已卸载');
-      localStorage.removeItem('kwifiPendingService');
-      await loadService();
-    } else if (String(r.error || '').includes('管理员')) {
-      // remember the intent, then relaunch elevated; the new window finishes it
-      localStorage.setItem('kwifiPendingService', action);
-      toast('需要管理员权限，正在请求…');
-      await api('/api/elevate', { method: 'POST' });
-    } else {
-      toast(r.error || '操作失败', true);
-    }
-  } catch (e) {
-    toast(e.message, true);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = label;
-  }
-}
-
-el.svcInstall?.addEventListener('click', () => setService('install'));
-el.svcRemove?.addEventListener('click', () => setService('remove'));
-
-(async () => {
-  await loadService();
-  const pending = localStorage.getItem('kwifiPendingService');
-  if (pending) {
-    localStorage.removeItem('kwifiPendingService');
-    await setService(pending);
-  }
-})();
-
 // runtime facts shown in the settings card
 // the data plane enforces blocking and shaping; show whether it is actually up
 function paintDataPlane(up) {
@@ -854,12 +894,6 @@ function paintDataPlane(up) {
   if (!dp) return;
   dp.textContent = up ? '运行中' : '未运行';
   dp.classList.toggle('warn-text', !up);
-}
-function paintFromStatus(s) {
-  if (!s) return;
-  paintDataPlane(Boolean(s.stealth && s.stealth.ttl === 'active'));
-  const av = $('#appVer');
-  if (av && s.appVersion) av.textContent = s.appVersion;
 }
 
 const listenAddr = $('#listenAddr');

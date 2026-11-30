@@ -59,13 +59,16 @@ try {
   zig cc -target x86_64-windows-gnu -O2 -Wall -municode -c kwifi.c -o kwifi.o
   if ($LASTEXITCODE -ne 0) { throw "kwifi.c compile failed (exit $LASTEXITCODE)" }
 
+  zig cc -target x86_64-windows-gnu -O2 -Wall -municode -c autostart.c -o autostart.o
+  if ($LASTEXITCODE -ne 0) { throw "autostart.c compile failed (exit $LASTEXITCODE)" }
+
   zig cc -target x86_64-windows-gnu -O2 -Wall -municode -c server.c -o server.o
   if ($LASTEXITCODE -ne 0) { throw "server.c compile failed (exit $LASTEXITCODE)" }
 
   zig c++ -target x86_64-windows-gnu -O2 -Wno-nullability-completeness -I wv2shim -c kgwebview.cpp -o kgwebview.o
   if ($LASTEXITCODE -ne 0) { throw "kgwebview.cpp compile failed (exit $LASTEXITCODE)" }
 
-  zig c++ -target x86_64-windows-gnu -O2 -municode -o ..\kwifi.exe kwifi.o server.o kgwebview.o `
+  zig c++ -target x86_64-windows-gnu -O2 -municode -o ..\kwifi.exe kwifi.o autostart.o server.o kgwebview.o `
     -lws2_32 -lshell32 -luser32 -lgdi32 -lole32 -loleaut32 -ladvapi32
   if ($LASTEXITCODE -ne 0) { throw "kwifi link failed (exit $LASTEXITCODE)" }
 

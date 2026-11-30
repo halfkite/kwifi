@@ -314,6 +314,7 @@ static struct {
 static wchar_t g_rootDir[MAX_PATH];
 static wchar_t g_dataDir[MAX_PATH];
 static int g_port = 17899;
+static SOCKET g_listenSock = INVALID_SOCKET;
 
 static void log_add(int level, const char *fmt, ...)
 {
@@ -544,8 +545,6 @@ static struct {
     HANDLE wake;
     int running;
 } Q;
-
-static HANDLE g_psThread = NULL;
 
 static DWORD WINAPI ps_worker(LPVOID param)
 {
@@ -1279,7 +1278,8 @@ static void build_status(sb *b)
             S.inBps, S.outBps);
     for (int i = S.histCount - 1; i >= 0; i--) {
         if (i != S.histCount - 1) sb_puts(b, ",");
-        sb_putf(b, "{\"t\":%lld,\"in\":%d,\"out\":%d}", S.hist[i].t, S.hist[i].in, S.hist[i].out);
+        sb_putf(b, "{\"t\":%lld,\"inBps\":%d,\"outBps\":%d,\"in\":%d,\"out\":%d}",
+                S.hist[i].t, S.hist[i].in, S.hist[i].out, S.hist[i].in, S.hist[i].out);
     }
     sb_puts(b, "]}");
 
@@ -1621,85 +1621,76 @@ static void api_device_link(SOCKET s, const char *body)
     http_json(s, 200, "{\"ok\":true}");
 }
 
+static const char *autostart_method_str(autostart_method_t m)
+{
+    switch (m) {
+    case AS_METHOD_TASK:           return "task";
+    case AS_METHOD_LEGACY_RUN:     return "legacy_run";
+    case AS_METHOD_LEGACY_STARTUP: return "legacy_startup";
+    default:                       return "none";
+    }
+}
+
+static void send_autostart_info(SOCKET s, const autostart_info_t *info)
+{
+    char cmd[1024] = {0};
+    if (info->command[0]) {
+        WideCharToMultiByte(CP_UTF8, 0, info->command, -1, cmd, sizeof(cmd), NULL, NULL);
+    }
+    sb b;
+    sb_init(&b, 512);
+    sb_puts(&b, "{\"ok\":true,\"data\":{\"enabled\":");
+    sb_puts(&b, info->enabled ? "true" : "false");
+    sb_puts(&b, ",\"method\":");
+    sb_json_str(&b, autostart_method_str(info->method));
+    sb_puts(&b, ",\"command\":");
+    sb_json_str(&b, info->enabled ? cmd : "");
+    sb_putf(&b, ",\"pathMatch\":%s,\"legacyFound\":%s,\"accessDenied\":%s}}",
+            info->path_match ? "true" : "false",
+            info->legacy_found ? "true" : "false",
+            info->access_denied ? "true" : "false");
+    http_json(s, 200, b.p);
+    sb_free(&b);
+}
+
 static void api_autostart(SOCKET s, const char *body, int isPost)
 {
-    wchar_t cmd[1024] = {0};
+    autostart_info_t info;
+    ZeroMemory(&info, sizeof(info));
+
     if (isPost) {
         int enable = j_get_bool(body, "enabled", 0);
-        int rc = kwifi_autostart_set(enable, cmd, 1024);
-        S.cfg.autoStart = enable ? 1 : 0;
-        cfg_save();
+        wchar_t err[512] = {0};
+        int rc = kwifi_autostart_set(enable, &info, err, 512);
         if (rc != 0) {
+            char u8err[512] = {0};
+            WideCharToMultiByte(CP_UTF8, 0,
+                                err[0] ? err : L"设置开机自启失败，请以管理员身份运行",
+                                -1, u8err, sizeof(u8err), NULL, NULL);
             sb b;
             sb_init(&b, 256);
             sb_puts(&b, "{\"ok\":false,\"error\":");
-            sb_json_str(&b, "注册表与启动文件夹都被拒绝，请检查安全软件");
+            sb_json_str(&b, u8err);
             sb_puts(&b, "}");
             http_json(s, 200, b.p);
             sb_free(&b);
             return;
         }
-        sb b;
-        sb_init(&b, 512);
-        sb_puts(&b, "{\"ok\":true,\"data\":{\"enabled\":");
-        sb_puts(&b, enable ? "true" : "false");
-        sb_puts(&b, ",\"command\":");
-        char u8[1024] = {0};
-        WideCharToMultiByte(CP_UTF8, 0, cmd, -1, u8, sizeof(u8), NULL, NULL);
-        sb_json_str(&b, enable ? u8 : "");
-        sb_puts(&b, ",\"method\":\"run\"}}");
-        http_json(s, 200, b.p);
-        sb_free(&b);
+        S.cfg.autoStart = (info.enabled && info.method == AS_METHOD_TASK) ? 1 : 0;
+        cfg_save();
+        log_add(0, enable ? "已开启免确认开机自启（计划任务）" : "已关闭开机自启");
+        send_autostart_info(s, &info);
         return;
     }
 
-    int enabled = kwifi_autostart_get(cmd, 1024);
-    sb b;
-    sb_init(&b, 512);
-    sb_puts(&b, "{\"ok\":true,\"data\":{\"enabled\":");
-    sb_puts(&b, enabled ? "true" : "false");
-    sb_puts(&b, ",\"command\":");
-    char u8[1024] = {0};
-    WideCharToMultiByte(CP_UTF8, 0, cmd, -1, u8, sizeof(u8), NULL, NULL);
-    sb_json_str(&b, enabled ? u8 : "");
-    sb_puts(&b, ",\"method\":\"run\"}}");
-    http_json(s, 200, b.p);
-    sb_free(&b);
+    kwifi_autostart_query(&info);
+    send_autostart_info(s, &info);
 }
 
-/* turning the backend into a Windows service is what removes the UAC prompt */
-static void api_service(SOCKET s, const char *body, int isPost)
-{
-    if (isPost) {
-        char action[16] = {0};
-        j_get_str(body, "action", action, sizeof(action));
-
-        int enable = !strcmp(action, "install");
-        int ok = enable ? kwifi_service_install() : kwifi_service_remove();
-        if (!ok) {
-            sb e;
-            sb_init(&e, 256);
-            sb_puts(&e, "{\"ok\":false,\"error\":\"需要管理员权限\"}");
-            http_json(s, 200, e.p);
-            sb_free(&e);
-            return;
-        }
-        log_add(0, enable ? "已安装 Windows 服务" : "已移除 Windows 服务");
-    }
-
-    sb b;
-    sb_init(&b, 256);
-    sb_putf(&b,
-            "{\"ok\":true,\"data\":{\"installed\":%s,\"running\":%s,\"backendIsService\":%s}}",
-            kwifi_service_installed() ? "true" : "false",
-            kwifi_service_running() ? "true" : "false",
-            kwifi_is_service() ? "true" : "false");
-    http_json(s, 200, b.p);
-    sb_free(&b);
-}
 /* ask Windows for administrator rights on demand (one UAC dialog) */
 static void api_elevate(SOCKET s, const char *body, int isPost)
 {
+    (void)body;
     if (isPost) {
         if (kwifi_is_admin()) {
             http_json(s, 200, "{\"ok\":true,\"data\":{\"admin\":true}}");
@@ -1717,57 +1708,22 @@ static void api_elevate(SOCKET s, const char *body, int isPost)
     http_json(s, 200, b.p);
     sb_free(&b);
 }
-/* silent elevation: a scheduled task makes UAC ask only once, at install time */
-static void api_task(SOCKET s, const char *body, int isPost)
-{
-    if (isPost) {
-        char action[16] = {0};
-        j_get_str(body, "action", action, sizeof(action));
 
-        int enable = !strcmp(action, "install");
-        int ok = enable ? kwifi_task_install() : kwifi_task_remove();
-        if (ok && enable) {
-            /* the task has an onlogon trigger; the Run key would start a second copy */
-            S.cfg.autoStart = 0;
-            cfg_save();
-        }
-        if (!ok) {
-            http_json(s, 200, "{\"ok\":false,\"error\":\"需要管理员权限，且计划任务服务需可用\"}");
-            return;
-        }
-        log_add(0, enable ? "已安装免 UAC 启动任务" : "已移除免 UAC 启动任务");
-    }
-
-    int state = kwifi_task_state();
-    sb b;
-    sb_init(&b, 256);
-    sb_puts(&b, "{\"ok\":true,\"data\":{\"installed\":");
-    sb_puts(&b, state ? "true" : "false");
-    sb_puts(&b, ",\"admin\":");
-    sb_puts(&b, S.admin ? "true" : "false");
-    sb_puts(&b, "}}");
-    http_json(s, 200, b.p);
-    sb_free(&b);
-}
 static void api_quit(SOCKET s, const char *body)
 {
-    int stop = j_get_bool(body, "stopHotspot", 1);
-
-    /* as a service the backend outlives the window: closing the interface must
-       not tear down the hotspot or stop the service */
-    if (kwifi_is_service()) {
-        log_add(0, "界面已关闭（服务继续运行）");
-        http_json(s, 200, "{\"ok\":true,\"data\":{\"service\":true}}");
+    if (S.quit) {
+        http_json(s, 200, "{\"ok\":true}");
         return;
     }
+    int stop = j_get_bool(body, "stopHotspot", 1);
 
+    S.quit = 1;
     http_json(s, 200, "{\"ok\":true}");
     helper_stop();
     if (stop) {
         job_t *j = ps_run("-Action stop", 0, 45000);
         ps_free(j);
     }
-    S.quit = 1;
     kwifi_request_exit();
 }
 
@@ -1819,10 +1775,10 @@ static void handle_request(SOCKET s)
 
 
     if (!strcmp(path, "/api/health")) {
-        char out[128];
+        char out[160];
         _snprintf(out, sizeof(out),
-                  "{\"ok\":true,\"pid\":%lu,\"admin\":%s,\"api\":\"4\",\"app\":\"" APP_VERSION "\"}",
-                  (unsigned long)GetCurrentProcessId(), S.admin ? "true" : "false");
+                  "{\"ok\":true,\"pid\":%lu,\"admin\":%s,\"api\":\"4\",\"version\":\"4\",\"app\":\"" APP_VERSION "\"}",
+                  (unsigned long)GetCurrentProcessId(), kwifi_is_admin() ? "true" : "false");
         http_json(s, 200, out);
         return;
     }
@@ -1854,9 +1810,12 @@ static void handle_request(SOCKET s)
     if (!strcmp(path, "/api/network")) { api_network(s, body); return; }
     if (!strcmp(path, "/api/stealth")) { api_stealth(s, body); return; }
     if (!strcmp(path, "/api/autostart")) { api_autostart(s, body, isPost); return; }
-    if (!strcmp(path, "/api/task")) { api_task(s, body, isPost); return; }
     if (!strcmp(path, "/api/elevate")) { api_elevate(s, body, isPost); return; }
-    if (!strcmp(path, "/api/service")) { api_service(s, body, isPost); return; }
+    if (!strcmp(path, "/api/ui/show")) {
+        kwifi_request_show_ui();
+        http_json(s, 200, "{\"ok\":true}");
+        return;
+    }
     if (!strcmp(path, "/api/quit")) { api_quit(s, body); return; }
     if (!strcmp(path, "/api/device") || !strcmp(path, "/api/limit")) {
         api_device(s, body, 0);
@@ -1911,6 +1870,18 @@ static DWORD WINAPI accept_thread(LPVOID param)
     return 0;
 }
 
+static void sse_close_all(void)
+{
+    EnterCriticalSection(&g_sseCs);
+    for (int i = 0; i < MAX_SSE; i++) {
+        if (g_sse[i] != INVALID_SOCKET) {
+            closesocket(g_sse[i]);
+            g_sse[i] = INVALID_SOCKET;
+        }
+    }
+    LeaveCriticalSection(&g_sseCs);
+}
+
 static DWORD WINAPI poll_thread(LPVOID param)
 {
     int tick = 0;
@@ -1934,9 +1905,14 @@ static DWORD WINAPI poll_thread(LPVOID param)
 static DWORD WINAPI auto_hotspot_thread(LPVOID param)
 {
     (void)param;
-    Sleep(6000);
+    if (!kwifi_is_admin()) {
+        log_add(1, "开机自启热点：当前非管理员权限，已跳过");
+        return 0;
+    }
 
-    for (int attempt = 0; attempt < 6; attempt++) {
+    Sleep(4000);
+
+    for (int attempt = 0; attempt < 8; attempt++) {
         if (S.quit) return 0;
         if (S.active) {
             log_add(0, "开机自启：热点已在线，跳过");
@@ -1982,6 +1958,25 @@ static void write_embedded(const wchar_t *dir, const wchar_t *name,
 {
     wchar_t path[MAX_PATH * 2];
     _snwprintf(path, MAX_PATH * 2, L"%s\\%s", dir, name);
+
+    HANDLE r = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING, 0, NULL);
+    if (r != INVALID_HANDLE_VALUE) {
+        DWORD sz = GetFileSize(r, NULL);
+        if (sz == len) {
+            unsigned char *cur = (unsigned char *)malloc(len ? len : 1);
+            DWORD got = 0;
+            if (cur && ReadFile(r, cur, len, &got, NULL) && got == len &&
+                memcmp(cur, data, len) == 0) {
+                free(cur);
+                CloseHandle(r);
+                return;
+            }
+            free(cur);
+        }
+        CloseHandle(r);
+    }
+
     HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return;
     DWORD w = 0;
@@ -2059,6 +2054,7 @@ void srv_start(HINSTANCE inst, const wchar_t *exeDir, const wchar_t *dataDir, in
         return;
     }
     listen(srv, 16);
+    g_listenSock = srv;
 
     DWORD tid = 0;
     HANDLE t1 = CreateThread(NULL, 0, accept_thread, (LPVOID)(ULONG_PTR)srv, 0, &tid);
@@ -2068,8 +2064,6 @@ void srv_start(HINSTANCE inst, const wchar_t *exeDir, const wchar_t *dataDir, in
     HANDLE t3 = CreateThread(NULL, 0, poll_thread, NULL, 0, &tid);
     if (t3) CloseHandle(t3);
 
-    /* first status right away so the window has data */
-    poll_once(1);
     log_add(0, "服务已就绪");
 
     if (S.cfg.autoHotspot) {
@@ -2081,7 +2075,11 @@ void srv_start(HINSTANCE inst, const wchar_t *exeDir, const wchar_t *dataDir, in
 void srv_stop(void)
 {
     S.quit = 1;
+    if (g_listenSock != INVALID_SOCKET) {
+        closesocket(g_listenSock);
+        g_listenSock = INVALID_SOCKET;
+    }
+    sse_close_all();
     helper_stop();
-    if (Q.wake) CloseHandle(Q.wake);
-    Q.wake = NULL;
+    if (Q.wake) SetEvent(Q.wake);
 }
