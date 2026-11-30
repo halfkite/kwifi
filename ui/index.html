@@ -145,7 +145,7 @@
       <label class="switch-row">
         <span class="switch-copy">
           <b>开机自启（免确认）</b>
-          <small>登录后通过 Windows 计划任务以管理员静默启动到托盘，开机无需再点 UAC 确认</small>
+          <small>通过计划任务静默以管理员启动到托盘</small>
         </span>
         <input type="checkbox" id="tAutostart" class="switch" />
       </label>
@@ -153,7 +153,7 @@
       <label class="switch-row">
         <span class="switch-copy">
           <b>开机自启热点</b>
-          <small>程序启动后自动开启热点，配合「开机自启」实现开机全自动开热点</small>
+          <small>启动后自动开启热点，无需手动操作</small>
         </span>
         <input type="checkbox" id="tAutoHotspot" class="switch" />
       </label>
@@ -164,20 +164,16 @@
       </div>
 
       <div class="settings-detail">
-        <span class="section-label">启动详情</span>
-        <dl class="kv kv-list">
-          <div><dt>自启方式</dt><dd id="asMethod">未启用</dd></div>
-          <div><dt>登录后行为</dt><dd id="asBehavior">仅手动启动</dd></div>
-          <div><dt>开机确认次数</dt><dd id="asPrompts">—</dd></div>
-        </dl>
-
-        <span class="section-label">运行信息</span>
-        <dl class="kv kv-list">
-          <div><dt>权限状态</dt><dd id="permState">—</dd></div>
-          <div><dt>版本</dt><dd id="appVer">—</dd></div>
-          <div><dt>监听地址</dt><dd id="listenAddr">127.0.0.1:17899</dd></div>
+        <span class="section-label">启动与运行</span>
+        <dl class="kv kv-grid kv-compact">
+          <div><dt>自启</dt><dd id="asMethod">未启用</dd></div>
+          <div><dt>确认</dt><dd id="asPrompts">—</dd></div>
+          <div><dt>行为</dt><dd id="asBehavior">仅手动</dd></div>
+          <div><dt>权限</dt><dd id="permState">—</dd></div>
           <div><dt>数据面</dt><dd id="dpState">未启动</dd></div>
-          <div><dt>数据目录</dt><dd>%LOCALAPPDATA%\Kwifi</dd></div>
+          <div><dt>版本</dt><dd id="appVer">—</dd></div>
+          <div><dt>监听</dt><dd id="listenAddr">127.0.0.1:17899</dd></div>
+          <div><dt>数据</dt><dd title="%LOCALAPPDATA%\Kwifi">%LOCALAPPDATA%\Kwifi</dd></div>
         </dl>
       </div>
 

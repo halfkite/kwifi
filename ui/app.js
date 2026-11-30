@@ -271,14 +271,34 @@ function timeAgo(ts) {
   return `${Math.floor(s / 86400)} 天前`;
 }
 
+function deviceAvatarHtml(icon, name) {
+  switch (icon) {
+    case 'phone':
+      return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 18h2"/></svg>`;
+    case 'tablet':
+      return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M11 17h2"/></svg>`;
+    case 'laptop':
+      return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="11" rx="2"/><path d="M2 19h20"/></svg>`;
+    case 'console':
+      return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="20" height="10" rx="4"/><path d="M7 10v4M5 12h4M16 11h.01M18 13h.01"/></svg>`;
+    default:
+      return (name || '?').slice(0, 1).toUpperCase();
+  }
+}
+
 function updateDeviceCard(card, c) {
   const offline = c.online === false;
   card.classList.toggle('blocked', c.blocked);
   card.classList.toggle('offline', offline);
-  card.querySelector('.js-avatar').textContent = (c.name || '?').slice(0, 1).toUpperCase();
+  const avatar = card.querySelector('.js-avatar');
+  if (c.icon && c.icon !== 'device') {
+    avatar.innerHTML = deviceAvatarHtml(c.icon, c.name);
+  } else {
+    avatar.textContent = (c.name || '?').slice(0, 1).toUpperCase();
+  }
   card.querySelector('.js-name').textContent = c.name || '未知设备';
   card.querySelector('.js-kind').textContent =
-    [c.kind, c.model && c.model !== c.name ? c.model : ''].filter(Boolean).join(' · ');
+    [c.kind && c.kind !== c.name ? c.kind : '', c.model && c.model !== c.name ? c.model : ''].filter(Boolean).join(' · ');
   card.querySelector('.js-ip').textContent = c.ip || '—';
   card.querySelector('.js-mac').textContent = c.mac.toUpperCase() + (c.randomMac ? ' (随机)' : '');
 
@@ -394,7 +414,12 @@ function createBlackCard(c) {
 }
 
 function updateBlackCard(card, c) {
-  card.querySelector('.js-avatar').textContent = (c.name || '?').slice(0, 1).toUpperCase();
+  const avatar = card.querySelector('.js-avatar');
+  if (c.icon && c.icon !== 'device') {
+    avatar.innerHTML = deviceAvatarHtml(c.icon, c.name);
+  } else {
+    avatar.textContent = (c.name || '?').slice(0, 1).toUpperCase();
+  }
   card.querySelector('.js-name').textContent = c.name || '未知设备';
   card.querySelector('.js-ip').textContent = c.ip || '无 IP';
   card.querySelector('.js-mac').textContent = c.mac.toUpperCase();
@@ -564,8 +589,9 @@ function render(s) {
   const net = s.network || {};
   if (document.activeElement !== el.totalMbps) el.totalMbps.value = net.totalMbps || '';
   if (document.activeElement !== el.hostPrio) el.hostPrio.value = String(net.hostPrio || 3);
+  const autoEst = net.autoMbps || Math.round((s.uplinkNic?.speedMbps || 0) * 0.9);
   el.policyHint.textContent = net.auto
-    ? `自动：按上行链路速率的 90%（当前约 ${net.totalMbps} Mbps），填 0 保持自动`
+    ? (autoEst > 0 ? `自动：按上行链路速率的 90%（当前约 ${autoEst} Mbps），填 0 保持自动` : '自动：按上行链路速率的 90%，填 0 保持自动')
     : `手动上限 ${net.totalMbps} Mbps`;
 
   el.tIpv6.checked = s.config?.stealth?.ipv6 ?? false;
@@ -684,11 +710,11 @@ function updateBehaviorText() {
   const asOn = Boolean(el.tAutostart?.checked);
   const hsOn = Boolean(el.tAutoHotspot?.checked);
   if (!asOn) {
-    el.asBehavior.textContent = '仅手动启动';
+    el.asBehavior.textContent = '仅手动';
   } else if (hsOn) {
-    el.asBehavior.textContent = '托盘常驻 + 自动开热点';
+    el.asBehavior.textContent = '托盘 + 开热点';
   } else {
-    el.asBehavior.textContent = '仅托盘常驻';
+    el.asBehavior.textContent = '托盘常驻';
   }
 }
 
@@ -722,16 +748,16 @@ function renderAutostart(data) {
   }
 
   if (el.asMethod) {
-    if (method === 'task') el.asMethod.textContent = '计划任务 \\KwifiAutoStart';
-    else if (method === 'legacy_run') el.asMethod.textContent = '旧版注册表 Run（需升级）';
-    else if (method === 'legacy_startup') el.asMethod.textContent = '旧版启动文件夹（需升级）';
+    if (method === 'task') el.asMethod.textContent = '计划任务';
+    else if (method === 'legacy_run') el.asMethod.textContent = '旧注册表 Run';
+    else if (method === 'legacy_startup') el.asMethod.textContent = '旧启动文件夹';
     else el.asMethod.textContent = '未启用';
   }
 
   if (el.asPrompts) {
-    if (method === 'task' && pathMatch) el.asPrompts.textContent = '0 次（静默提权）';
-    else if (method === 'legacy_run' || method === 'legacy_startup') el.asPrompts.textContent = '每次开机弹窗（旧方式）';
-    else if (method === 'task') el.asPrompts.textContent = '路径不一致，建议更新';
+    if (method === 'task' && pathMatch) el.asPrompts.textContent = '0 次';
+    else if (method === 'legacy_run' || method === 'legacy_startup') el.asPrompts.textContent = '每次弹窗';
+    else if (method === 'task') el.asPrompts.textContent = '待更新路径';
     else el.asPrompts.textContent = '—';
   }
 
@@ -754,10 +780,11 @@ function renderAutostart(data) {
   }
 
   if (el.autostartHint) {
+    el.autostartHint.title = data?.command || '';
     if (method === 'task' && pathMatch) {
-      el.autostartHint.textContent = `已启用免确认自启：${data.command || '计划任务 \\KwifiAutoStart'}。此后每次开机直接以管理员驻留托盘，无需任何确认。`;
+      el.autostartHint.textContent = '已启用计划任务 \\KwifiAutoStart，开机静默以管理员驻留托盘（0 次确认）。';
     } else if (method === 'legacy_run' || method === 'legacy_startup') {
-      el.autostartHint.textContent = `当前仍使用旧版自启（${data.command || ''}），点击上方「升级为免确认自启」即可彻底消除开机弹窗。`;
+      el.autostartHint.textContent = '当前仍使用旧版自启，点击上方「升级为免确认自启」即可消除开机弹窗。';
     } else if (accessDenied) {
       el.autostartHint.textContent = '当前为普通用户权限，无法读取系统计划任务详情；开启或点击上方「授予管理员权限」后可查看和修改。';
     } else {

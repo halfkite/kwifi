@@ -182,8 +182,38 @@ function Set-IcsSharing([bool]$enable, $hotspotName, $uplinkName) {
 
 # ---------------- clients / limits ----------------
 
-function Get-Clients {
+function Get-Clients($tetherMgr = $null) {
   $prefix = $script:IcsSubnet
+  $ipHost = @{}
+  $macHost = @{}
+
+  $hics = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts.ics'
+  if (Test-Path $hics) {
+    try {
+      foreach ($ln in (Get-Content $hics -ErrorAction SilentlyContinue)) {
+        if ($ln -match "^\s*($([regex]::Escape($prefix))\.\d{1,3})\s+([^\s#]+)") {
+          $hip = $Matches[1]
+          $hn = ($Matches[2] -replace '\.(mshome\.net|local|lan)\.?$', '')
+          if ($hn -and $hip -ne "$prefix.1" -and $hip -ne "$prefix.255") {
+            $ipHost[$hip] = $hn
+          }
+        }
+      }
+    } catch { }
+  }
+
+  if ($tetherMgr) {
+    try {
+      foreach ($tc in $tetherMgr.GetTetheringClients()) {
+        $tmac = ([string]$tc.MacAddress -replace '-', ':').ToLower()
+        $thost = $tc.HostNames | Where-Object { $_ -and $_ -notmatch '^\d+\.\d+\.\d+\.\d+$' } | Select-Object -First 1
+        if ($tmac -and $thost) {
+          $macHost[$tmac] = ([string]$thost -replace '\.(mshome\.net|local|lan)\.?$', '')
+        }
+      }
+    } catch { }
+  }
+
   $entries = @()
   $raw = & arp.exe -a 2>&1 | Out-String
   foreach ($line in ($raw -split "`r?`n")) {
@@ -193,7 +223,10 @@ function Get-Clients {
       if ($ip -notlike "$prefix.*") { continue }
       if ($ip -like "$prefix.1" -or $ip -like "$prefix.255") { continue }
       if ($mac -eq 'ff:ff:ff:ff:ff:ff') { continue }
-      $entries += [pscustomobject]@{ ip = $ip; mac = $mac }
+      $hn = ''
+      if ($macHost.ContainsKey($mac)) { $hn = $macHost[$mac] }
+      elseif ($ipHost.ContainsKey($ip)) { $hn = $ipHost[$ip] }
+      $entries += [pscustomobject]@{ ip = $ip; mac = $mac; hostname = $hn }
     }
   }
   ,@($entries | Sort-Object { [version]$_.ip })
@@ -332,7 +365,11 @@ function Invoke-Status {
   $nics = Get-Nics
   $hotspot = Get-HotspotNic $nics
   $uplink = Get-UplinkNic $nics $hotspot
-  $tetherState = Get-TetheringState
+  $mgr = Get-TetheringManager
+  $tetherState = $null
+  if ($mgr) {
+    try { $tetherState = $mgr.TetheringOperationalState.ToString() } catch { $tetherState = $null }
+  }
   $hosted = $null
   if (-not $tetherState) { $hosted = Get-HostedNetworkState }
 
@@ -342,7 +379,6 @@ function Invoke-Status {
     $stateText = $tetherState
     $active = ($tetherState -eq 'On')
     try {
-      $mgr = Get-TetheringManager
       if ($mgr) { $ssid = $mgr.GetCurrentAccessPointConfiguration().Ssid }
     } catch { }
   } elseif ($null -ne $hosted) {
@@ -353,7 +389,7 @@ function Invoke-Status {
   }
 
   $clients = @()
-  if ($hotspot) { $clients = Get-Clients }
+  if ($hotspot) { $clients = Get-Clients $mgr }
 
   # policies and per-adapter stealth checks cost hundreds of ms, so they are
   # only collected on an explicit full refresh

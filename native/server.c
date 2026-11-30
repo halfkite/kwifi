@@ -22,6 +22,7 @@
 #include "embedded.h"
 #include "version.h"
 #include "server.h"
+#include "devid.h"
 
 #define MAX_DEV      256
 #define MAX_LOG      200
@@ -298,11 +299,11 @@ static struct {
     logrec logs[MAX_LOG];
     int logHead, logCount;
 
-    char psData[8192];      /* raw JSON object from net.ps1 data */
+    char psData[16384];     /* raw JSON object from net.ps1 data */
     int admin, active;
     char method[32], state[64], ssid[64], ttlState[24];
     char hnic[1024], unic[1024];
-    char clients[4096];     /* raw clients array (ip/mac only) */
+    char clients[8192];     /* raw clients array (ip/mac/hostname) */
     long long inBps, outBps;
     struct { long long t; int in, out; } hist[60];
     int histCount;
@@ -1049,7 +1050,7 @@ static void helper_read_stats(void)
 
 static void poll_once(int full)
 {
-    char data[8192];
+    char data[16384];
     char args[128];
     _snprintf(args, sizeof(args), "-Action status -Detail %s", full ? "full" : "quick");
     if (!ps_json(args, 1, data, sizeof(data), 60000)) {
@@ -1059,6 +1060,9 @@ static void poll_once(int full)
         return;
     }
 
+    devid_refresh_hosts_ics();
+
+    int devDirty = 0;
     EnterCriticalSection(&S.cs);
     lstrcpynA(S.psData, data, sizeof(S.psData));
     S.admin = j_get_bool(data, "admin", 0);
@@ -1070,6 +1074,47 @@ static void poll_once(int full)
     j_get_raw(data, "hotspotNic", S.hnic, sizeof(S.hnic));
     j_get_raw(data, "uplinkNic", S.unic, sizeof(S.unic));
     j_get_raw(data, "clients", S.clients, sizeof(S.clients));
+
+    /* Resolve & persist hostnames for connected clients */
+    const char *cp = strchr(S.clients, '[');
+    if (cp) cp++;
+    while (cp && *cp) {
+        cp = j_skip_ws(cp);
+        if (*cp != '{') break;
+        const char *ce = j_skip_value(cp);
+        char obj[512];
+        size_t n = (size_t)(ce - cp);
+        if (n >= sizeof(obj)) n = sizeof(obj) - 1;
+        memcpy(obj, cp, n);
+        obj[n] = 0;
+
+        char ip[40] = {0}, mac[32] = {0}, rawHn[128] = {0}, hn[128] = {0};
+        j_get_str(obj, "ip", ip, sizeof(ip));
+        j_get_str(obj, "mac", mac, sizeof(mac));
+        j_get_str(obj, "hostname", rawHn, sizeof(rawHn));
+        if (ip[0] && mac[0]) {
+            device_t *d = dev_find(mac, 1);
+            if (d) {
+                if (_stricmp(d->ip, ip) != 0) {
+                    lstrcpynA(d->ip, ip, sizeof(d->ip));
+                    devDirty = 1;
+                }
+                d->lastSeen = (long long)time(NULL) * 1000;
+
+                if (rawHn[0]) devid_clean_hostname(rawHn, hn, sizeof(hn));
+                if (!hn[0]) devid_lookup_hosts_ics(ip, hn, sizeof(hn));
+                if (!hn[0]) devid_lookup_rdns(ip, hn, sizeof(hn));
+                if (!hn[0]) devid_queue_rdns(ip);
+
+                if (hn[0] && _stricmp(d->hostname, hn) != 0) {
+                    lstrcpynA(d->hostname, hn, sizeof(d->hostname));
+                    devDirty = 1;
+                }
+            }
+        }
+        cp = j_skip_ws(ce);
+        if (*cp == ',') cp++;
+    }
 
     /* traffic from uplink counters */
     double bIn = j_get_num(S.unic, "bytesIn", 0);
@@ -1092,6 +1137,7 @@ static void poll_once(int full)
     lastIn = bIn;
     lastOut = bOut;
     lastTick = now;
+    if (devDirty) dev_save();
     LeaveCriticalSection(&S.cs);
 
     helper_write_conf(data);
@@ -1139,6 +1185,53 @@ static int sse_add(SOCKET s)
 
 /* ---------------- status JSON for the UI ---------------- */
 
+static void emit_device_json(sb *b, const device_t *d, const char *ip, const char *mac, int online)
+{
+    const char *hn = (d && d->hostname[0]) ? d->hostname : "";
+    char liveHn[128] = {0};
+    if (!hn[0] && ip && ip[0]) {
+        if (devid_lookup_hosts_ics(ip, liveHn, sizeof(liveHn)) ||
+            devid_lookup_rdns(ip, liveHn, sizeof(liveHn))) {
+            hn = liveHn;
+        }
+    }
+
+    dev_identity_t id;
+    devid_identify(hn, mac, &id);
+
+    const char *disp = (d && d->alias[0])
+                           ? d->alias
+                           : (id.display_name[0] ? id.display_name : "未知设备");
+    const char *model = (d && d->alias[0] && id.display_name[0] &&
+                         _stricmp(d->alias, id.display_name) != 0)
+                            ? id.display_name
+                            : "";
+
+    sb_puts(b, "{\"ip\":"); sb_json_str(b, ip);
+    sb_puts(b, ",\"mac\":"); sb_json_str(b, mac);
+    sb_puts(b, ",\"hostname\":"); sb_json_str(b, hn[0] ? hn : NULL);
+    sb_puts(b, ",\"alias\":"); sb_json_str(b, d ? d->alias : "");
+    sb_puts(b, ",\"note\":"); sb_json_str(b, d ? d->note : "");
+    sb_puts(b, ",\"name\":"); sb_json_str(b, disp);
+    sb_puts(b, ",\"kind\":"); sb_json_str(b, id.kind[0] ? id.kind : "设备");
+    sb_puts(b, ",\"model\":"); sb_json_str(b, model);
+    sb_puts(b, ",\"icon\":"); sb_json_str(b, id.icon[0] ? id.icon : "device");
+    sb_putf(b, ",\"randomMac\":%s", (mac[1] == '2' || mac[1] == '6' || mac[1] == 'A' || mac[1] == 'E' ||
+                                      mac[1] == 'a' || mac[1] == 'e') ? "true" : "false");
+    sb_putf(b, ",\"prio\":%d,\"blocked\":%s", d ? d->prio : 3,
+            d && d->blocked ? "true" : "false");
+    sb_putf(b, ",\"upMbps\":%d,\"downMbps\":%d", d ? d->upMbps : 0, d ? d->downMbps : 0);
+    sb_putf(b, ",\"upKbps\":%d,\"downKbps\":%d", d ? d->upMbps * 1000 : 0, d ? d->downMbps * 1000 : 0);
+    sb_putf(b, ",\"upBps\":%lld,\"downBps\":%lld",
+            online && d ? d->upBps : 0LL, online && d ? d->downBps : 0LL);
+    sb_putf(b, ",\"online\":%s", online ? "true" : "false");
+    if (online) sb_putf(b, ",\"drops\":%lld", d ? d->drops : 0LL);
+    sb_putf(b, ",\"lastSeen\":%lld", d ? d->lastSeen : 0LL);
+    if (d && d->aliasTo[0]) { sb_puts(b, ",\"aliasTo\":"); sb_json_str(b, d->aliasTo); }
+    else sb_puts(b, ",\"aliasTo\":null");
+    sb_puts(b, "}");
+}
+
 static void build_status(sb *b)
 {
     EnterCriticalSection(&S.cs);
@@ -1154,9 +1247,12 @@ static void build_status(sb *b)
     sb_puts(b, ",\"uplinkNic\":");
     sb_puts(b, S.unic[0] ? S.unic : "{}");
 
-    /* clients: the PS list enriched with what we store */
+    /* clients: online list + offline history */
     sb_puts(b, ",\"clients\":[");
     int first = 1;
+    char onlineMacs[MAX_DEV][32];
+    int onlineCount = 0;
+
     const char *p = strchr(S.clients, '[');
     if (p) p++;
     while (p && *p) {
@@ -1177,38 +1273,13 @@ static void build_status(sb *b)
             if (d) {
                 lstrcpynA(d->ip, ip, sizeof(d->ip));
                 d->lastSeen = (long long)time(NULL) * 1000;
-                if (!d->hostname[0]) {
-                    char hn[128] = {0};
-                    j_get_str(obj, "hostname", hn, sizeof(hn));
-                    if (hn[0]) lstrcpynA(d->hostname, hn, sizeof(d->hostname));
-                }
+            }
+            if (onlineCount < MAX_DEV) {
+                lstrcpynA(onlineMacs[onlineCount++], mac, sizeof(onlineMacs[0]));
             }
             if (!first) sb_puts(b, ",");
             first = 0;
-            sb_puts(b, "{\"ip\":"); sb_json_str(b, ip);
-            sb_puts(b, ",\"mac\":"); sb_json_str(b, mac);
-            sb_puts(b, ",\"hostname\":");
-            sb_json_str(b, d && d->hostname[0] ? d->hostname : NULL);
-            sb_puts(b, ",\"alias\":"); sb_json_str(b, d ? d->alias : "");
-            sb_puts(b, ",\"note\":"); sb_json_str(b, d ? d->note : "");
-            sb_puts(b, ",\"name\":");
-            sb_json_str(b, d && d->alias[0] ? d->alias : (d && d->hostname[0] ? d->hostname : "未知设备"));
-            sb_puts(b, ",\"kind\":\"设备\",\"model\":\"\",\"icon\":\"device\"");
-            sb_putf(b, ",\"randomMac\":%s", (mac[1] == '2' || mac[1] == '6' || mac[1] == 'A' || mac[1] == 'E' ||
-                                              mac[1] == 'a' || mac[1] == 'e') ? "true" : "false");
-            sb_putf(b, ",\"prio\":%d,\"blocked\":%s", d ? d->prio : 3,
-                    d && d->blocked ? "true" : "false");
-            sb_putf(b, ",\"upMbps\":%d,\"downMbps\":%d", d ? d->upMbps : 0, d ? d->downMbps : 0);
-            sb_putf(b, ",\"upKbps\":%d,\"downKbps\":%d", d ? d->upMbps * 1000 : 0, d ? d->downMbps * 1000 : 0);
-            /* real measured throughput; the UI shows this next to the name */
-            sb_putf(b, ",\"upBps\":%lld,\"downBps\":%lld",
-                    d ? d->upBps : 0LL, d ? d->downBps : 0LL);
-            sb_puts(b, ",\"online\":true");
-            sb_putf(b, ",\"drops\":%lld", d ? d->drops : 0);
-            sb_putf(b, ",\"lastSeen\":%lld", d ? d->lastSeen : 0);
-            if (d && d->aliasTo[0]) { sb_puts(b, ",\"aliasTo\":"); sb_json_str(b, d->aliasTo); }
-            else sb_puts(b, ",\"aliasTo\":null");
-            sb_puts(b, "}");
+            emit_device_json(b, d, ip, mac, 1);
         }
         p = j_skip_ws(e);
         if (*p == ',') p++;
@@ -1218,33 +1289,13 @@ static void build_status(sb *b)
     for (int i = 0; i < S.devCount; i++) {
         device_t *d = &S.dev[i];
         int online = 0;
-        const char *q = strchr(S.clients, '[');
-        if (q && d->ip[0]) {
-            char needle[64];
-            _snprintf(needle, sizeof(needle), "\"%s\"", d->ip);
-            if (strstr(S.clients, needle)) online = 1;
+        for (int k = 0; k < onlineCount; k++) {
+            if (_stricmp(onlineMacs[k], d->mac) == 0) { online = 1; break; }
         }
         if (online) continue;
         if (!first) sb_puts(b, ",");
         first = 0;
-        sb_puts(b, "{\"ip\":"); sb_json_str(b, d->ip);
-        sb_puts(b, ",\"mac\":"); sb_json_str(b, d->mac);
-        sb_puts(b, ",\"hostname\":"); sb_json_str(b, d->hostname[0] ? d->hostname : NULL);
-        sb_puts(b, ",\"alias\":"); sb_json_str(b, d->alias);
-        sb_puts(b, ",\"note\":"); sb_json_str(b, d->note);
-        sb_puts(b, ",\"name\":");
-        sb_json_str(b, d->alias[0] ? d->alias : (d->hostname[0] ? d->hostname : "未知设备"));
-        sb_puts(b, ",\"kind\":\"设备\",\"model\":\"\",\"icon\":\"device\"");
-        sb_puts(b, ",\"randomMac\":false");
-        sb_putf(b, ",\"prio\":%d,\"blocked\":%s,\"upMbps\":%d,\"downMbps\":%d",
-                d->prio, d->blocked ? "true" : "false", d->upMbps, d->downMbps);
-        sb_putf(b, ",\"upKbps\":%d,\"downKbps\":%d", d->upMbps * 1000, d->downMbps * 1000);
-        sb_puts(b, ",\"upBps\":0,\"downBps\":0");
-        sb_puts(b, ",\"online\":false");
-        sb_putf(b, ",\"lastSeen\":%lld", d->lastSeen);
-        if (d->aliasTo[0]) { sb_puts(b, ",\"aliasTo\":"); sb_json_str(b, d->aliasTo); }
-        else sb_puts(b, ",\"aliasTo\":null");
-        sb_puts(b, "}");
+        emit_device_json(b, d, d->ip, d->mac, 0);
     }
     sb_puts(b, "]");
 
@@ -1256,9 +1307,12 @@ static void build_status(sb *b)
     sb_json_str(b, helper_alive() ? "active" : "ready");
     sb_puts(b, "}");
 
+    double uplinkSpeed = j_get_num(S.unic, "speedMbps", 0);
+    int autoMbps = (uplinkSpeed > 0) ? (int)(uplinkSpeed * 0.9) : 0;
+
     sb_putf(b, ",\"ttlState\":\"%s\"", helper_alive() ? "active" : S.ttlState[0] ? S.ttlState : "ready");
-    sb_putf(b, ",\"network\":{\"totalMbps\":%d,\"auto\":%s,\"hostPrio\":%d}",
-            S.cfg.totalMbps, S.cfg.totalMbps <= 0 ? "true" : "false", S.cfg.hostPrio);
+    sb_putf(b, ",\"network\":{\"totalMbps\":%d,\"autoMbps\":%d,\"auto\":%s,\"hostPrio\":%d}",
+            S.cfg.totalMbps, autoMbps, S.cfg.totalMbps <= 0 ? "true" : "false", S.cfg.hostPrio);
 
     sb_puts(b, ",\"config\":{\"ssid\":"); sb_json_str(b, S.cfg.ssid);
     sb_puts(b, ",\"password\":"); sb_json_str(b, S.cfg.password);
@@ -2018,6 +2072,7 @@ void srv_start(HINSTANCE inst, const wchar_t *exeDir, const wchar_t *dataDir, in
 
     cfg_load();
     dev_load();
+    devid_init();
 
     /* net.ps1 and the data plane live next to the state */
     write_embedded(g_dataDir, L"net.ps1", res_net_ps1, res_net_ps1_len);
