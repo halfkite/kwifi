@@ -29,9 +29,14 @@ if (-not $Version) {
   if (-not $Version) { $Version = '0.0.0' }
 }
 $displayVersion = $Version
-# Windows needs four numeric parts; "0.6.0" becomes "0.6.0.0"
-if ($Version -notmatch '^\d+\.\d+\.\d+\.\d+$') { $Version = "$Version.0" }
-Write-Host "==> version $Version"
+# Windows needs four numeric parts; e.g. "1.0.0" -> "1.0.0.0", "1.0.1-r1" -> "1.0.1.1"
+if ($Version -match '^(\d+\.\d+\.\d+)-r(\d+)$') {
+  $Version = "$($Matches[1]).$($Matches[2])"
+} else {
+  $Version = $Version -replace '-.*$', ''
+  if ($Version -notmatch '^\d+\.\d+\.\d+\.\d+$') { $Version = "$Version.0" }
+}
+Write-Host "==> version $Version ($displayVersion)"
 $env:ZIG_GLOBAL_CACHE_DIR = Join-Path $root '.zig\global'
 $env:ZIG_LOCAL_CACHE_DIR = Join-Path $root '.zig\local'
 
@@ -39,6 +44,8 @@ if (-not (Get-Command zig -ErrorAction SilentlyContinue)) {
   throw 'zig not found in PATH (https://ziglang.org/download/)'
 }
 
+$stagePath = Join-Path $PSScriptRoot 'kwifi.stage.exe'
+$exePath = Join-Path $root 'kwifi.exe'
 Push-Location $PSScriptRoot
 try {
   if ($RebuildHelper -or -not (Test-Path (Join-Path $PSScriptRoot 'win\ttlfix.exe'))) {
@@ -71,11 +78,9 @@ try {
   zig c++ -target x86_64-windows-gnu -O2 -Wno-nullability-completeness -I wv2shim -c kgwebview.cpp -o kgwebview.o
   if ($LASTEXITCODE -ne 0) { throw "kgwebview.cpp compile failed (exit $LASTEXITCODE)" }
 
-  zig c++ -target x86_64-windows-gnu -O2 -municode -o ..\kwifi.exe kwifi.o autostart.o devid.o server.o kgwebview.o `
+  zig c++ -target x86_64-windows-gnu -O2 -municode -o $stagePath kwifi.o autostart.o devid.o server.o kgwebview.o `
     -lws2_32 -lshell32 -luser32 -lgdi32 -lole32 -loleaut32 -ladvapi32
   if ($LASTEXITCODE -ne 0) { throw "kwifi link failed (exit $LASTEXITCODE)" }
-
-  $exePath = Join-Path $root 'kwifi.exe'
 
   Write-Host '==> resources'
   # always rebuild: a stale respatch.exe silently keeps the old version strings
@@ -84,19 +89,20 @@ try {
   if (-not (Test-Path (Join-Path $PSScriptRoot 'app.ico'))) {
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'gen-icon.ps1')
   }
-  & (Join-Path $PSScriptRoot 'respatch.exe') $exePath (Join-Path $PSScriptRoot 'app.manifest') (Join-Path $PSScriptRoot 'app.ico') $Version 'kwifi hotspot console'
+  & (Join-Path $PSScriptRoot 'respatch.exe') $stagePath (Join-Path $PSScriptRoot 'app.manifest') (Join-Path $PSScriptRoot 'app.ico') $Version 'kwifi hotspot console'
   if ($LASTEXITCODE -ne 0) { throw "resource patch failed (exit $LASTEXITCODE)" }
 
-  $bytes = [System.IO.File]::ReadAllBytes($exePath)
+  $bytes = [System.IO.File]::ReadAllBytes($stagePath)
   $peOff = [BitConverter]::ToInt32($bytes, 0x3C) + 24 + 68
   if ([BitConverter]::ToUInt16($bytes, $peOff) -ne 2) {
     $bytes[$peOff] = 2
     $bytes[$peOff + 1] = 0
-    [System.IO.File]::WriteAllBytes($exePath, $bytes)
+    [System.IO.File]::WriteAllBytes($stagePath, $bytes)
     Write-Host '    subsystem -> windows (no console window)'
   }
 
   # ---------------------------------------------------------------- archive
+  $archived = $null
   if (-not $NoArchive) {
     if (-not $ArchiveRoot) { $ArchiveRoot = Join-Path $root 'builds' }
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
@@ -104,7 +110,7 @@ try {
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
 
     $archived = Join-Path $dir 'kwifi.exe'
-    Copy-Item $exePath $archived -Force
+    Copy-Item $stagePath $archived -Force
 
     $hash = (Get-FileHash $archived -Algorithm SHA256).Hash.ToLower()
     $commit = ''
@@ -127,8 +133,19 @@ try {
     Write-Host "    $dir"
   }
 
-  Get-Item $exePath, (Join-Path $PSScriptRoot 'win\ttlfix.exe') |
-    Select-Object FullName, @{n = 'KB'; e = { [math]::Round($_.Length / 1KB) } }
+  try {
+    Copy-Item $stagePath $exePath -Force
+  } catch {
+    if ($NoArchive) { throw }
+    Write-Warning "could not overwrite $exePath (running?); archived build is ready at $archived"
+  }
+
+  $outItems = @()
+  if ($archived -and (Test-Path $archived)) { $outItems += Get-Item $archived }
+  if (Test-Path $exePath) { $outItems += Get-Item $exePath }
+  $outItems += Get-Item (Join-Path $PSScriptRoot 'win\ttlfix.exe')
+  $outItems | Select-Object FullName, @{n = 'KB'; e = { [math]::Round($_.Length / 1KB) } }
 } finally {
+  Remove-Item $stagePath -Force -ErrorAction SilentlyContinue
   Pop-Location
 }
