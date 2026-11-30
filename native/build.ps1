@@ -44,7 +44,7 @@ if (-not (Get-Command zig -ErrorAction SilentlyContinue)) {
   throw 'zig not found in PATH (https://ziglang.org/download/)'
 }
 
-$stagePath = Join-Path $PSScriptRoot 'kwifi.stage.exe'
+$stagePath = Join-Path ([System.IO.Path]::GetTempPath()) "kwifi-stage-$PID.exe"
 $exePath = Join-Path $root 'kwifi.exe'
 Push-Location $PSScriptRoot
 try {
