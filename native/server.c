@@ -535,6 +535,7 @@ typedef struct job {
     struct job *next;
     char args[1024];
     int prio;              /* 0 = user action, 1 = polling */
+    int detached;          /* 1 = worker frees job on completion */
     char *out;
     int ok;
     HANDLE done;
@@ -579,7 +580,8 @@ static DWORD WINAPI ps_worker(LPVOID param)
             HANDLE rd = NULL, wr = NULL;
             if (!CreatePipe(&rd, &wr, &sa, 0)) {
                 j->ok = 0;
-                SetEvent(j->done);
+                if (j->detached) { free(j->out); free(j); }
+                else SetEvent(j->done);
                 continue;
             }
             SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
@@ -601,7 +603,8 @@ static DWORD WINAPI ps_worker(LPVOID param)
             if (!started) {
                 CloseHandle(rd);
                 j->ok = 0;
-                SetEvent(j->done);
+                if (j->detached) { free(j->out); free(j); }
+                else SetEvent(j->done);
                 continue;
             }
 
@@ -630,10 +633,30 @@ static DWORD WINAPI ps_worker(LPVOID param)
 
             j->out = out.p;
             j->ok = (code == 0);
-            SetEvent(j->done);
+            if (j->detached) {
+                free(j->out);
+                free(j);
+            } else {
+                SetEvent(j->done);
+            }
         }
     }
     return 0;
+}
+
+static void ps_run_async(const char *args, int prio)
+{
+    job_t *j = (job_t *)calloc(1, sizeof(job_t));
+    if (!j) return;
+    lstrcpynA(j->args, args, sizeof(j->args));
+    j->prio = prio;
+    j->detached = 1;
+
+    EnterCriticalSection(&Q.cs);
+    j->next = Q.head;
+    Q.head = j;
+    LeaveCriticalSection(&Q.cs);
+    SetEvent(Q.wake);
 }
 
 static job_t *ps_run(const char *args, int prio, int timeoutMs)
@@ -727,6 +750,7 @@ static void helper_extract(void)
 
 static void helper_write_conf(const char *psData)
 {
+    EnterCriticalSection(&S.cs);
     sb b;
     sb_init(&b, 2048);
     sb_putf(&b, "enabled=%d\nttl=128\nhostprio=%d\n", S.cfg.st_ttl ? 1 : 0, S.cfg.hostPrio);
@@ -835,6 +859,7 @@ static void helper_write_conf(const char *psData)
         CloseHandle(h);
     }
     sb_free(&b);
+    LeaveCriticalSection(&S.cs);
 }
 
 static int helper_alive(void)
@@ -1002,15 +1027,15 @@ static void helper_read_stats(void)
                     if (n >= sizeof(obj)) n = sizeof(obj) - 1;
                     memcpy(obj, vs, n);
                     obj[n] = 0;
-                    int blocked = j_get_int(obj, "blocked", 0);
                     double drops = j_get_num(obj, "drops", 0);
                     double up = j_get_num(obj, "up", 0);
                     double down = j_get_num(obj, "down", 0);
                     DWORD now = GetTickCount();
+                    EnterCriticalSection(&S.cs);
                     for (int k = 0; k < S.devCount; k++) {
                         if (_stricmp(S.dev[k].ip, ip) == 0) {
-                            if (blocked) S.dev[k].blocked = 1;
-                            S.dev[k].drops = (long long)drops;
+                            device_t *d = &S.dev[k];
+                            d->drops = d->blocked ? (long long)drops : 0;
 
                             /* turn the cumulative byte count into a rate. Only
                                differencing a previous reading of the same helper
@@ -1018,7 +1043,6 @@ static void helper_read_stats(void)
                                records the baseline. A counter that went backwards
                                means the helper restarted (or its client entry was
                                cleared), so re-baseline instead of showing a spike. */
-                            device_t *d = &S.dev[k];
                             DWORD dt = now - d->lastStatTick;
                             if (d->lastStatTick && dt >= 200 && dt < 10000 &&
                                 up >= d->upBytes && down >= d->downBytes) {
@@ -1037,6 +1061,7 @@ static void helper_read_stats(void)
                             d->lastStatTick = now;
                         }
                     }
+                    LeaveCriticalSection(&S.cs);
                     p = j_skip_ws(ve);
                     if (*p == ',') p++;
                 }
@@ -1394,6 +1419,15 @@ static void http_json(SOCKET s, int code, const char *json)
 /* forward */
 static void build_status(sb *b);
 
+static void broadcast_status(void)
+{
+    sb b;
+    sb_init(&b, 8192);
+    build_status(&b);
+    sse_send_all(b.p, b.len);
+    sb_free(&b);
+}
+
 /* ---------------- route handlers ---------------- */
 
 static void api_status(SOCKET s)
@@ -1508,6 +1542,8 @@ static void api_network(SOCKET s, const char *body)
             S.cfg.totalMbps, S.cfg.hostPrio);
     http_json(s, 200, b.p);
     sb_free(&b);
+    helper_write_conf(S.psData);
+    broadcast_status();
 }
 
 static void api_stealth(SOCKET s, const char *body)
@@ -1543,6 +1579,7 @@ static void api_device(SOCKET s, const char *body, int blockAlias)
     j_get_str(body, "mac", mac, sizeof(mac));
     j_get_str(body, "ip", ip, sizeof(ip));
 
+    EnterCriticalSection(&S.cs);
     device_t *d = NULL;
     if (mac[0]) d = dev_find(mac, 0);
     if (!d && ip[0]) {
@@ -1552,6 +1589,7 @@ static void api_device(SOCKET s, const char *body, int blockAlias)
     }
     if (!d && mac[0]) d = dev_find(mac, 1);
     if (!d) {
+        LeaveCriticalSection(&S.cs);
         http_json(s, 200, "{\"ok\":false,\"error\":\"这台设备当前不在线，请刷新后重试\"}");
         return;
     }
@@ -1573,31 +1611,41 @@ static void api_device(SOCKET s, const char *body, int blockAlias)
     if (blockAlias && j_find(body, "block", NULL)) wantBlock = j_get_bool(body, "block", 0);
     if (j_find(body, "blocked", NULL)) wantBlock = j_get_bool(body, "blocked", 0);
 
-    if (wantBlock >= 0 && wantBlock != d->blocked) {
+    int blockChanged = (wantBlock >= 0 && wantBlock != d->blocked);
+    if (blockChanged) {
         d->blocked = wantBlock;
-        if (d->ip[0]) {
-            char args[160];
-            _snprintf(args, sizeof(args), "-Action %s -Ip %s",
-                      d->blocked ? "block" : "unblock", d->ip);
-            job_t *j = ps_run(args, 0, 60000);
-            ps_free(j);
-        }
+        if (!d->blocked) d->drops = 0;
         log_add(0, "%s %s", d->blocked ? "已封禁" : "已解封",
                 d->alias[0] ? d->alias : d->mac);
     }
-    if (d->ip[0] && (d->upMbps || d->downMbps)) {
-        char args[200];
-        _snprintf(args, sizeof(args), "-Action limit -Ip %s -UpKbps %d -DownKbps %d",
-                  d->ip, d->upMbps * 1000, d->downMbps * 1000);
-        job_t *j = ps_run(args, 0, 60000);
-        ps_free(j);
-    }
+
+    char devMac[32] = {0}, devIp[40] = {0};
+    lstrcpynA(devMac, d->mac, sizeof(devMac));
+    lstrcpynA(devIp, d->ip, sizeof(devIp));
+    int devBlocked = d->blocked;
+    int devPrio = d->prio;
+    int devUp = d->upMbps;
+    int devDown = d->downMbps;
 
     dev_save();
-
-    /* apply the rule now: rewriting the config and starting the data plane here
-       makes blocking take effect immediately instead of on the next poll */
     helper_write_conf(S.psData);
+    LeaveCriticalSection(&S.cs);
+
+    if (blockChanged && devIp[0]) {
+        char args[160];
+        _snprintf(args, sizeof(args), "-Action %s -Ip %s",
+                  devBlocked ? "block" : "unblock", devIp);
+        ps_run_async(args, 0);
+    }
+    if (devIp[0] && (devUp || devDown)) {
+        char args[200];
+        _snprintf(args, sizeof(args), "-Action limit -Ip %s -UpKbps %d -DownKbps %d",
+                  devIp, devUp * 1000, devDown * 1000);
+        ps_run_async(args, 0);
+    }
+
+    /* apply the rule now: starting/stopping the data plane here makes blocking
+       take effect immediately without waiting for the next poll */
     if (dataplane_needed()) {
         if (!helper_alive()) helper_start();
     } else if (helper_alive()) {
@@ -1608,31 +1656,36 @@ static void api_device(SOCKET s, const char *body, int blockAlias)
        put the device back, otherwise the interface would show a block that is
        not being enforced */
     if (wantBlock == 1 && !helper_alive()) {
-        d->blocked = 0;
+        EnterCriticalSection(&S.cs);
+        device_t *rd = dev_find(devMac, 0);
+        if (rd) rd->blocked = 0;
         dev_save();
         helper_write_conf(S.psData);
-        log_add(1, "封禁失败: 数据面未运行, 已回滚 (%s)", d->mac);
+        LeaveCriticalSection(&S.cs);
+        log_add(1, "封禁失败: 数据面未运行, 已回滚 (%s)", devMac);
 
         sb e;
         sb_init(&e, 512);
         sb_puts(&e, "{\"ok\":false,\"error\":");
-        sb_json_str(&e, "数据面没有运行，封禁不会生效。请用管理员权限运行，或在设置里安装后台服务。");
+        sb_json_str(&e, "数据面没有运行，封禁不会生效。请点击顶部「授予管理员权限」后重试。");
         sb_puts(&e, ",\"dataplane\":false}");
         http_json(s, 200, e.p);
         sb_free(&e);
+        broadcast_status();
         return;
     }
 
     sb b;
     sb_init(&b, 512);
     sb_puts(&b, "{\"ok\":true,\"data\":{");
-    sb_puts(&b, "\"mac\":"); sb_json_str(&b, d->mac);
-    sb_puts(&b, ",\"blocked\":"); sb_puts(&b, d->blocked ? "true" : "false");
-    sb_putf(&b, ",\"prio\":%d,\"upMbps\":%d,\"downMbps\":%d", d->prio, d->upMbps, d->downMbps);
+    sb_puts(&b, "\"mac\":"); sb_json_str(&b, devMac);
+    sb_puts(&b, ",\"blocked\":"); sb_puts(&b, devBlocked ? "true" : "false");
+    sb_putf(&b, ",\"prio\":%d,\"upMbps\":%d,\"downMbps\":%d", devPrio, devUp, devDown);
     sb_putf(&b, ",\"dataplane\":%s", helper_alive() ? "true" : "false");
     sb_puts(&b, "},\"warnings\":[]}");
     http_json(s, 200, b.p);
     sb_free(&b);
+    broadcast_status();
 }
 
 static void api_device_delete(SOCKET s, const char *body)
@@ -1643,16 +1696,21 @@ static void api_device_delete(SOCKET s, const char *body)
         http_json(s, 200, "{\"ok\":false,\"error\":\"缺少 mac\"}");
         return;
     }
+    EnterCriticalSection(&S.cs);
     for (int i = 0; i < S.devCount; i++) {
         if (_stricmp(S.dev[i].mac, mac) == 0) {
             for (int k = i; k < S.devCount - 1; k++) S.dev[k] = S.dev[k + 1];
             S.devCount--;
             dev_save();
+            helper_write_conf(S.psData);
+            LeaveCriticalSection(&S.cs);
             log_add(0, "已删除设备记录 %s", mac);
             http_json(s, 200, "{\"ok\":true}");
+            broadcast_status();
             return;
         }
     }
+    LeaveCriticalSection(&S.cs);
     http_json(s, 200, "{\"ok\":false,\"error\":\"设备记录不存在\"}");
 }
 
@@ -1661,18 +1719,23 @@ static void api_device_link(SOCKET s, const char *body)
     char mac[32] = {0}, to[32] = {0};
     j_get_str(body, "mac", mac, sizeof(mac));
     j_get_str(body, "aliasTo", to, sizeof(to));
+    EnterCriticalSection(&S.cs);
     device_t *d = dev_find(mac, 1);
     if (!d) {
+        LeaveCriticalSection(&S.cs);
         http_json(s, 200, "{\"ok\":false,\"error\":\"缺少 mac\"}");
         return;
     }
     if (to[0] && !_stricmp(mac, to)) {
+        LeaveCriticalSection(&S.cs);
         http_json(s, 200, "{\"ok\":false,\"error\":\"不能合并到自己\"}");
         return;
     }
     lstrcpynA(d->aliasTo, to, sizeof(d->aliasTo));
     dev_save();
+    LeaveCriticalSection(&S.cs);
     http_json(s, 200, "{\"ok\":true}");
+    broadcast_status();
 }
 
 static const char *autostart_method_str(autostart_method_t m)
@@ -1943,13 +2006,7 @@ static DWORD WINAPI poll_thread(LPVOID param)
         if (S.quit) break;
         poll_once((tick % 4) == 0);
         tick++;
-
-        sb b;
-        sb_init(&b, 8192);
-        build_status(&b);
-        sse_send_all(b.p, b.len);
-        sb_free(&b);
-
+        broadcast_status();
         Sleep(POLL_MS);
     }
     return 0;

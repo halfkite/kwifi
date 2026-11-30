@@ -35,7 +35,7 @@
 
 #define MAXBUF        0xFFFF
 #define MAX_CLIENTS   64
-#define RELOAD_MS     1000
+#define RELOAD_MS     250
 #define STATS_MS      1000
 #define MAX_PRIO      5
 #define DEFAULT_PRIO  3
@@ -607,80 +607,81 @@ int main(int argc, char **argv)
            receives, and survives a DHCP address change */
         if (blocked_frame(packet, packet_len)) {
             g_dropped++;
-            DWORD mac_now = now_ms();
-            refill_budget(mac_now);
-            if (config_path && mac_now - last_reload >= RELOAD_MS) {
-                last_reload = mac_now;
-                load_config(config_path);
+            int mac_off = addr.IPv6 ? -1 : ipv4_offset(packet, packet_len);
+            if (mac_off >= 0 && packet_len >= (UINT)(mac_off + 20)) {
+                const unsigned char *mip = packet + mac_off;
+                uint32_t msrc = ((uint32_t)mip[12] << 24) | ((uint32_t)mip[13] << 16) |
+                                ((uint32_t)mip[14] << 8) | mip[15];
+                uint32_t mdst = ((uint32_t)mip[16] << 24) | ((uint32_t)mip[17] << 16) |
+                                ((uint32_t)mip[18] << 8) | mip[19];
+                int mupload = addr.Outbound ? 0 : 1;
+                uint32_t cip = mupload ? msrc : mdst;
+                if (is_client_ip(cip)) {
+                    client_t *mc = client_for(cip, 1);
+                    if (mc) {
+                        mc->blocked = 1;
+                        mc->drops++;
+                    }
+                }
             }
-            continue;
-        }
+            keep = 0;
+        } else {
+            int off = addr.IPv6 ? -1 : ipv4_offset(packet, packet_len);
+            if (off >= 0 && packet_len >= (UINT)(off + 20)) {
+                unsigned char *ip = packet + off;
+                unsigned char *ttl = &ip[8];
+                uint32_t src = ((uint32_t)ip[12] << 24) | ((uint32_t)ip[13] << 16) |
+                               ((uint32_t)ip[14] << 8) | ip[15];
+                uint32_t dst = ((uint32_t)ip[16] << 24) | ((uint32_t)ip[17] << 16) |
+                               ((uint32_t)ip[18] << 8) | ip[19];
 
-        int off = addr.IPv6 ? -1 : ipv4_offset(packet, packet_len);
-        if (off >= 0 && packet_len >= (UINT)(off + 20)) {
-            unsigned char *ip = packet + off;
-            unsigned char *ttl = &ip[8];
-            uint32_t src = ((uint32_t)ip[12] << 24) | ((uint32_t)ip[13] << 16) |
-                           ((uint32_t)ip[14] << 8) | ip[15];
-            uint32_t dst = ((uint32_t)ip[16] << 24) | ((uint32_t)ip[17] << 16) |
-                           ((uint32_t)ip[18] << 8) | ip[19];
+                int upload = addr.Outbound ? 0 : 1;   /* outbound = towards the client */
+                client_t *c = NULL;
+                int prio;
 
-            int upload = addr.Outbound ? 0 : 1;   /* outbound = towards the client */
-            client_t *c = NULL;
-            int prio;
+                if (upload) {
+                    if (is_client_ip(src)) c = client_for(src, 1);
+                } else {
+                    if (is_client_ip(dst)) c = client_for(dst, 1);
+                }
 
-            if (upload) {
-                if (is_client_ip(src)) c = client_for(src, 1);
-            } else {
-                if (is_client_ip(dst)) c = client_for(dst, 1);
-            }
-
-            if (c && c->blocked) {
-                keep = 0;
-                g_dropped++;
-                c->drops++;
-            } else if (c) {
-                prio = c->prio;
-                if (!account(c, upload, packet_len)) {
+                if (c && c->blocked) {
                     keep = 0;
                     g_dropped++;
                     c->drops++;
-                } else if (!budget_allows(upload, prio, packet_len)) {
-                    keep = 0;
-                    g_prio_drops++;
-                    c->drops++;
+                } else if (c) {
+                    prio = c->prio;
+                    if (!account(c, upload, packet_len)) {
+                        keep = 0;
+                        g_dropped++;
+                        c->drops++;
+                    } else if (!budget_allows(upload, prio, packet_len)) {
+                        keep = 0;
+                        g_prio_drops++;
+                        c->drops++;
+                    }
+                } else {
+                    /* host's own traffic does not consume a client bucket */
+                    if (!budget_allows(upload, g_host_prio, packet_len)) {
+                        keep = 0;
+                        g_prio_drops++;
+                    }
                 }
-            } else {
-                /* host's own traffic does not consume a client bucket */
-                if (!budget_allows(upload, g_host_prio, packet_len)) {
-                    keep = 0;
-                    g_prio_drops++;
-                }
-            }
 
-            /* TTL rewrite only for packets leaving towards the internet */
-            if (keep && !upload && addr.Outbound && g_enabled && !is_client_ip(dst) && *ttl != (unsigned char)g_ttl) {
-                *ttl = (unsigned char)g_ttl;
-                WinDivertHelperCalcChecksums(packet, packet_len, &addr, 0);
-                g_rewritten++;
+                /* TTL rewrite only for packets leaving towards the internet */
+                if (keep && !upload && addr.Outbound && g_enabled && !is_client_ip(dst) && *ttl != (unsigned char)g_ttl) {
+                    *ttl = (unsigned char)g_ttl;
+                    WinDivertHelperCalcChecksums(packet, packet_len, &addr, 0);
+                    g_rewritten++;
+                }
             }
         }
 
-        if (!keep) {
-            /* still keep the config fresh: a rule change must apply even while
-               traffic is being dropped */
-            DWORD reload_now = now_ms();
-            refill_budget(reload_now);
-            if (config_path && reload_now - last_reload >= RELOAD_MS) {
-                last_reload = reload_now;
-                load_config(config_path);
+        if (keep) {
+            UINT send_len = 0;
+            if (!WinDivertSend(wd, packet, packet_len, &send_len, &addr)) {
+                fprintf(stderr, "send failed: %lu\n", GetLastError());
             }
-            continue;          /* dropped: never re-injected */
-        }
-
-        UINT send_len = 0;
-        if (!WinDivertSend(wd, packet, packet_len, &send_len, &addr)) {
-            fprintf(stderr, "send failed: %lu\n", GetLastError());
         }
 
         DWORD now = now_ms();

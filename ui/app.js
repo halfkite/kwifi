@@ -175,18 +175,33 @@ function createDeviceCard(c) {
       card.remove();
     }
   });
-  card.querySelector('[data-act="block"]').addEventListener('click', async () => {
+  const blockBtn = card.querySelector('[data-act="block"]');
+  blockBtn.addEventListener('click', async () => {
+    if (blockBtn.disabled) return;
     const cur = (status?.clients || []).find((x) => x.mac === card.dataset.mac);
-    const r = await api('/api/device', {
-      method: 'POST',
-      body: JSON.stringify({ mac: card.dataset.mac, blocked: !cur?.blocked }),
-    });
-    if (!r.ok) {
-      toast(r.error || '操作失败', true);
-      pollNow();
-    } else {
-      toast(r.data.blocked ? '已封禁该设备' : '已解封');
-      pollNow();
+    const want = !cur?.blocked;
+    blockBtn.disabled = true;
+    try {
+      const r = await api('/api/device', {
+        method: 'POST',
+        body: JSON.stringify({ mac: card.dataset.mac, blocked: want }),
+      });
+      if (!r.ok) {
+        toast(r.error || '操作失败', true);
+        pollNow();
+      } else {
+        if (cur) {
+          cur.blocked = Boolean(r.data.blocked);
+          if (!cur.blocked) cur.drops = 0;
+          render(status);
+        }
+        toast(r.data.blocked ? '已封禁该设备' : '已解封');
+        pollNow();
+      }
+    } catch (e) {
+      toast(e.message, true);
+    } finally {
+      blockBtn.disabled = false;
     }
   });
 
@@ -397,15 +412,32 @@ function createBlackCard(c) {
     </div>
     <div class="device-actions"><button class="ghost-btn small" data-act="unblock">解封</button></div>`;
 
-  card.querySelector('[data-act="unblock"]').addEventListener('click', async () => {
-    const r = await api('/api/device', {
-      method: 'POST',
-      body: JSON.stringify({ mac: card.dataset.mac, blocked: false }),
-    });
-    if (!r.ok) toast(r.error || '解封失败', true);
-    else {
-      toast('已解封');
-      if (r.warning) toast(r.warning, true);
+  const unblockBtn = card.querySelector('[data-act="unblock"]');
+  unblockBtn.addEventListener('click', async () => {
+    if (unblockBtn.disabled) return;
+    unblockBtn.disabled = true;
+    try {
+      const r = await api('/api/device', {
+        method: 'POST',
+        body: JSON.stringify({ mac: card.dataset.mac, blocked: false }),
+      });
+      if (!r.ok) {
+        toast(r.error || '解封失败', true);
+      } else {
+        const cur = (status?.clients || []).find((x) => x.mac === card.dataset.mac);
+        if (cur) {
+          cur.blocked = false;
+          cur.drops = 0;
+          render(status);
+        }
+        toast('已解封');
+        if (r.warning) toast(r.warning, true);
+        pollNow();
+      }
+    } catch (e) {
+      toast(e.message, true);
+    } finally {
+      unblockBtn.disabled = false;
     }
   });
 
