@@ -7,12 +7,13 @@
 [CmdletBinding()]
 param(
   [Parameter(Mandatory = $true)]
-  [ValidateSet('status','doctor','start','stop','limit','block','unblock','stealth','stealth-reset','ttl','name')]
+  [ValidateSet('status','doctor','start','stop','limit','block','unblock','stealth','stealth-reset','ttl','name','offline-ap')]
   [string]$Action,
 
   [string]$Ssid,
   [string]$Password,
   [ValidateSet('auto','2.4','5')][string]$Band = 'auto',
+  [ValidateSet('on','off')][string]$OfflineHotspot = 'on',
 
   [string]$Ip,
   [int]$UpKbps = -1,
@@ -154,6 +155,150 @@ function Get-HostedNetworkState {
     }
   }
   [pscustomobject]@{ status = $status; ssid = $ssid; clients = $clients }
+}
+
+# ---------------- Wi-Fi Direct offline SoftAP ----------------
+
+function Get-OfflineApPaths {
+  [pscustomobject]@{
+    pidf   = Join-Path $PSScriptRoot 'offlineap.pid'
+    statef = Join-Path $PSScriptRoot 'offlineap.state'
+    stopf  = Join-Path $PSScriptRoot 'offlineap.stop'
+    errf   = Join-Path $PSScriptRoot 'offlineap.err'
+  }
+}
+
+function Test-WifiDirectAp {
+  try {
+    $null = [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher, Windows.Devices.WiFiDirect, ContentType = WindowsRuntime]
+    $true
+  } catch { $false }
+}
+
+function Get-OfflineApInfo {
+  $p = Get-OfflineApPaths
+  if (-not (Test-Path $p.pidf)) { return $null }
+  $procId = 0
+  try { $procId = [int]((Get-Content $p.pidf -Raw).Trim()) } catch { return $null }
+  if ($procId -le 0) { return $null }
+  $proc = Get-Process -Id $procId -ErrorAction SilentlyContinue
+  if (-not $proc -or $proc.ProcessName -notmatch 'powershell|pwsh') {
+    Remove-Item $p.pidf, $p.statef, $p.stopf -Force -ErrorAction SilentlyContinue
+    return $null
+  }
+  $ssid = $null
+  $st = 'Starting'
+  if (Test-Path $p.statef) {
+    try {
+      foreach ($ln in (Get-Content $p.statef -ErrorAction SilentlyContinue)) {
+        if ($ln -match '^status=(.+)$') { $st = $Matches[1].Trim() }
+        elseif ($ln -match '^ssid=(.*)$') { $ssid = $Matches[1] }
+      }
+    } catch { }
+  }
+  [pscustomobject]@{ running = ($st -eq 'Started'); pid = $procId; ssid = $ssid; status = $st }
+}
+
+function Stop-OfflineAp {
+  $p = Get-OfflineApPaths
+  $procId = 0
+  if (Test-Path $p.pidf) {
+    try { $procId = [int]((Get-Content $p.pidf -Raw).Trim()) } catch { $procId = 0 }
+  }
+  if ($procId -gt 0) {
+    $proc = Get-Process -Id $procId -ErrorAction SilentlyContinue
+    if ($proc -and ($proc.ProcessName -match 'powershell|pwsh')) {
+      try { Set-Content -Path $p.stopf -Value '1' -Encoding ASCII } catch { }
+      for ($i = 0; $i -lt 30; $i++) {
+        Start-Sleep -Milliseconds 100
+        $proc.Refresh()
+        if ($proc.HasExited) { break }
+      }
+      if (-not $proc.HasExited) {
+        try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { }
+      }
+    }
+  }
+  Remove-Item $p.pidf, $p.statef, $p.stopf, $p.errf -Force -ErrorAction SilentlyContinue
+}
+
+function Invoke-OfflineApHost {
+  $p = Get-OfflineApPaths
+  Remove-Item $p.stopf, $p.errf -Force -ErrorAction SilentlyContinue
+  $pub = $null
+  try {
+    $null = [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher, Windows.Devices.WiFiDirect, ContentType = WindowsRuntime]
+    $pub = [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher]::new()
+    $pub.Advertisement.ListenStateDiscoverability = [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementListenStateDiscoverability]::Normal
+    $pub.Advertisement.IsAutonomousGroupOwnerEnabled = $true
+    $pub.Advertisement.LegacySettings.IsEnabled = $true
+    $pub.Advertisement.LegacySettings.Ssid = $Ssid
+    $cred = $pub.Advertisement.LegacySettings.Passphrase
+    $cred.Password = $Password
+    $pub.Start()
+
+    $started = $false
+    for ($i = 0; $i -lt 50; $i++) {
+      $st = $pub.Status.ToString()
+      if ($st -eq 'Started') { $started = $true; break }
+      if ($st -eq 'Aborted') { break }
+      Start-Sleep -Milliseconds 100
+    }
+    if (-not $started) {
+      throw "Wi-Fi Direct advertisement status: $($pub.Status)"
+    }
+    Set-Content -Path $p.statef -Value ("status=Started`nssid=$Ssid") -Encoding UTF8
+
+    while (-not (Test-Path $p.stopf)) {
+      if ($pub.Status.ToString() -ne 'Started') { break }
+      Start-Sleep -Milliseconds 500
+    }
+    [ordered]@{ ok = $true; action = 'offline-ap'; data = [ordered]@{ stopped = $true }; warnings = @(); error = $null }
+  } catch {
+    try { Set-Content -Path $p.errf -Value $_.Exception.Message -Encoding UTF8 } catch { }
+    [ordered]@{ ok = $false; action = 'offline-ap'; data = $null; warnings = @(); error = $_.Exception.Message }
+  } finally {
+    if ($pub) { try { $pub.Stop() } catch { } }
+    Remove-Item $p.pidf, $p.statef, $p.stopf -Force -ErrorAction SilentlyContinue
+  }
+}
+
+function Start-OfflineAp {
+  if (-not (Test-WifiDirectAp)) { throw 'Wi-Fi Direct SoftAP API unavailable' }
+  Stop-OfflineAp
+  $p = Get-OfflineApPaths
+  $selfPath = $PSCommandPath
+  if (-not $selfPath) { $selfPath = Join-Path $PSScriptRoot 'net.ps1' }
+  $argList = @(
+    '-NoProfile',
+    '-ExecutionPolicy', 'Bypass',
+    '-File', $selfPath,
+    '-Action', 'offline-ap',
+    '-Ssid', $Ssid,
+    '-Password', $Password
+  )
+  $np = Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -WindowStyle Hidden -PassThru
+  Set-Content -Path $p.pidf -Value $np.Id -Encoding ASCII
+
+  for ($i = 0; $i -lt 80; $i++) {
+    Start-Sleep -Milliseconds 100
+    if (Test-Path $p.errf) {
+      $err = (Get-Content $p.errf -Raw -ErrorAction SilentlyContinue).Trim()
+      Stop-OfflineAp
+      throw $(if ($err) { $err } else { 'offline SoftAP start failed' })
+    }
+    if (Test-Path $p.statef) {
+      $st = Get-Content $p.statef -Raw -ErrorAction SilentlyContinue
+      if ($st -match 'status=Started') { return $np.Id }
+    }
+    $np.Refresh()
+    if ($np.HasExited) {
+      Stop-OfflineAp
+      throw "offline SoftAP host exited prematurely (code $($np.ExitCode))"
+    }
+  }
+  Stop-OfflineAp
+  throw 'offline SoftAP start timed out'
 }
 
 # ---------------- ICS ----------------
@@ -371,7 +516,13 @@ function Invoke-Status {
     try { $tetherState = $mgr.TetheringOperationalState.ToString() } catch { $tetherState = $null }
   }
   $hosted = $null
-  if (-not $tetherState) { $hosted = Get-HostedNetworkState }
+  $offlineAp = $null
+  if (-not $tetherState) {
+    $offlineAp = Get-OfflineApInfo
+    if (-not $offlineAp -or -not $offlineAp.running) {
+      $hosted = Get-HostedNetworkState
+    }
+  }
 
   $method = $null; $active = $false; $ssid = $null; $stateText = 'unknown'
   if ($tetherState) {
@@ -381,6 +532,11 @@ function Invoke-Status {
     try {
       if ($mgr) { $ssid = $mgr.GetCurrentAccessPointConfiguration().Ssid }
     } catch { }
+  } elseif ($offlineAp -and $offlineAp.running) {
+    $method = 'offline_ap'
+    $stateText = 'On'
+    $active = $true
+    $ssid = $offlineAp.ssid
   } elseif ($null -ne $hosted) {
     $method = 'hosted'
     $stateText = $hosted.status
@@ -429,6 +585,7 @@ function Invoke-Start {
 
   $mgr = Get-TetheringManager
   if ($mgr) {
+    Stop-OfflineAp
     try {
       $cfg = $mgr.GetCurrentAccessPointConfiguration()
       $configured = ($cfg.Ssid -eq $Ssid) -and ($cfg.Passphrase -eq $Password) -and ($Band -eq 'auto')
@@ -451,14 +608,29 @@ function Invoke-Start {
       if ($r.Status -ne 'Success') { throw "tethering start failed: $($r.Status) $($r.AdditionalErrorMessage)" }
       return [ordered]@{ ok = $true; action = 'start'; data = [ordered]@{ method = 'winrt'; ssid = $Ssid }; warnings = @($script:Warnings); error = $null }
     } catch {
-      Add-Warning "WinRT start failed, falling back to hosted network: $($_.Exception.Message)"
+      Add-Warning "WinRT start failed, falling back: $($_.Exception.Message)"
+    }
+  } elseif ($OfflineHotspot -eq 'off') {
+    throw 'no internet connection available (enable offline hotspot to start without internet)'
+  }
+
+  if ($OfflineHotspot -eq 'on') {
+    $curOff = Get-OfflineApInfo
+    if ($curOff -and $curOff.running -and $curOff.ssid -eq $Ssid) {
+      return [ordered]@{ ok = $true; action = 'start'; data = [ordered]@{ method = 'offline_ap'; ssid = $Ssid; offline = $true; reused = $true }; warnings = @($script:Warnings); error = $null }
+    }
+    try {
+      $apPid = Start-OfflineAp
+      return [ordered]@{ ok = $true; action = 'start'; data = [ordered]@{ method = 'offline_ap'; ssid = $Ssid; offline = $true; pid = $apPid }; warnings = @($script:Warnings); error = $null }
+    } catch {
+      Add-Warning "Wi-Fi Direct offline SoftAP failed, falling back to hosted network: $($_.Exception.Message)"
     }
   }
 
   & netsh.exe wlan set hostednetwork mode=allow "ssid=$Ssid" "key=$Password" keyUsage=persistent 2>&1 | Out-Null
-  if ($LASTEXITCODE -ne 0) { throw 'failed to configure hosted network (adapter may not support it)' }
+  if ($LASTEXITCODE -ne 0) { throw 'failed to configure hotspot (no internet and adapter unsupported)' }
   & netsh.exe wlan start hostednetwork 2>&1 | Out-Null
-  if ($LASTEXITCODE -ne 0) { throw 'failed to start hosted network (driver may not support it)' }
+  if ($LASTEXITCODE -ne 0) { throw 'failed to start hotspot (no internet and hosted network unsupported)' }
 
   Start-Sleep -Milliseconds 1500
   $nics = Get-Nics
@@ -467,14 +639,19 @@ function Invoke-Start {
   if ($hotspot -and $uplink) {
     try { Set-IcsSharing $true $hotspot.name $uplink.name } catch { Add-Warning "ICS enable failed: $($_.Exception.Message)" }
   } else {
-    Add-Warning 'hotspot or uplink adapter not found; internet sharing was not enabled'
+    Add-Warning 'no uplink adapter found; hotspot started in local offline mode'
   }
-  [ordered]@{ ok = $true; action = 'start'; data = [ordered]@{ method = 'hosted'; ssid = $Ssid }; warnings = @($script:Warnings); error = $null }
+  [ordered]@{ ok = $true; action = 'start'; data = [ordered]@{ method = 'hosted'; ssid = $Ssid; offline = (-not [bool]$uplink) }; warnings = @($script:Warnings); error = $null }
 }
 
 function Invoke-Stop {
   if (-not (Test-Admin)) { throw 'administrator rights required' }
   $done = $false
+  $off = Get-OfflineApInfo
+  if ($off) {
+    Stop-OfflineAp
+    $done = $true
+  }
   $mgr = Get-TetheringManager
   if ($mgr) {
     try {
@@ -592,6 +769,7 @@ function Invoke-Doctor {
     data   = [ordered]@{
       admin          = (Test-Admin)
       winrtTethering = $(if (Test-WinRtTethering) { 'available' } else { 'missing' })
+      wifiDirectAp   = $(if (Test-WifiDirectAp) { 'available' } else { 'missing' })
       hostedNetwork  = $hostedSupported
       hotspotAdapter = $hotspot
       uplinkAdapter  = $uplink
@@ -621,6 +799,7 @@ try {
     'stealth-reset' { $payload = Invoke-StealthReset }
     'ttl'           { $payload = Invoke-Ttl }
     'name'          { $payload = Invoke-Name }
+    'offline-ap'    { $payload = Invoke-OfflineApHost }
   }
 } catch {
   $payload = [ordered]@{ ok = $false; action = $Action; data = $null; warnings = @($script:Warnings); error = $_.Exception.Message }

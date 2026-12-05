@@ -21,15 +21,24 @@ const el = {
   blacklist: $('#blacklist'),
   blacklistEmpty: $('#blacklistEmpty'),
   blackCount: $('#blackCount'),
+  tabDevicesBtn: $('#tabDevicesBtn'),
+  tabBlackBtn: $('#tabBlackBtn'),
+  tabDevicesPanel: $('#tabDevicesPanel'),
+  tabBlackPanel: $('#tabBlackPanel'),
   rateDown: $('#rateDown'),
   rateUp: $('#rateUp'),
   chart: $('#chart'),
   log: $('#log'),
+  logCount: $('#logCount'),
+  logToggleBtn: $('#logToggleBtn'),
+  logToggleLabel: $('#logToggleLabel'),
+  logPanel: $('#logPanel'),
   tIpv6: $('#tIpv6'),
   tMcast: $('#tMcast'),
   tTtl: $('#tTtl'),
   tAutostart: $('#tAutostart'),
   tAutoHotspot: $('#tAutoHotspot'),
+  tOfflineHotspot: $('#tOfflineHotspot'),
   autostartBadge: $('#autostartBadge'),
   autostartActionBox: $('#autostartActionBox'),
   autostartActionMsg: $('#autostartActionMsg'),
@@ -54,11 +63,14 @@ const el = {
   doctorDialog: $('#doctorDialog'),
   doctorOut: $('#doctorOut'),
   doctorCopy: $('#doctorCopy'),
+  topVer: $('#topVer'),
 };
 
 let status = null;
 let busy = false;
 let editingMac = null;
+let activeTab = 'devices';
+let showPass = false;
 
 const BAND_LABEL = { auto: '自动', '2.4': '2.4 GHz', '5': '5 GHz' };
 const PRIO_LABEL = { 1: 'P1 · 最高', 2: 'P2', 3: 'P3 · 默认', 4: 'P4', 5: 'P5 · 最低' };
@@ -112,51 +124,111 @@ async function api(path, options) {
   return data;
 }
 
+// ---------------- tabs & log toggle ----------------
+
+function switchTab(tab) {
+  activeTab = tab;
+  const isDevices = tab === 'devices';
+  el.tabDevicesBtn.classList.toggle('active', isDevices);
+  el.tabDevicesBtn.setAttribute('aria-selected', String(isDevices));
+  el.tabBlackBtn.classList.toggle('active', !isDevices);
+  el.tabBlackBtn.setAttribute('aria-selected', String(!isDevices));
+  el.tabDevicesPanel.hidden = !isDevices;
+  el.tabBlackPanel.hidden = isDevices;
+}
+
+el.tabDevicesBtn.addEventListener('click', () => switchTab('devices'));
+el.tabBlackBtn.addEventListener('click', () => switchTab('blacklist'));
+
+el.logToggleBtn.addEventListener('click', () => {
+  const open = el.logPanel.hidden;
+  el.logPanel.hidden = !open;
+  el.logToggleBtn.setAttribute('aria-expanded', String(open));
+  el.logToggleLabel.textContent = open ? '收起' : '展开';
+  if (open) el.log.scrollTop = el.log.scrollHeight;
+});
+
+el.kvPass.style.cursor = 'pointer';
+el.kvPass.title = '点击切换明文显示';
+el.kvPass.addEventListener('click', () => {
+  showPass = !showPass;
+  if (status) renderPassword();
+});
+
+function renderPassword() {
+  const pw = status?.config?.password || '';
+  if (!pw) {
+    el.kvPass.textContent = '—';
+  } else {
+    el.kvPass.textContent = showPass ? pw : '•'.repeat(Math.min(12, pw.length));
+  }
+}
+
 // ---------------- devices ----------------
 
 function createDeviceCard(c) {
   const card = document.createElement('div');
-  card.className = 'device';
+  card.className = 'device-card';
   card.dataset.mac = c.mac;
   card.innerHTML = `
-    <div class="avatar js-avatar">·</div>
-    <div class="device-main">
-      <div class="device-name"><span class="js-name">—</span><span class="pill js-pill">在线</span></div>
-      <div class="device-meta"><span class="js-kind">—</span><span class="js-ip"></span><span class="js-mac"></span><span class="js-note"></span><span class="js-rate"></span><span class="js-drops" hidden></span><button class="js-merge chip-link" hidden></button></div>
+    <div class="device-top">
+      <div class="avatar js-avatar">·</div>
+      <div class="device-id">
+        <div class="device-name-row">
+          <span class="js-name">—</span>
+          <span class="pill js-pill">在线</span>
+        </div>
+        <div class="device-sub">
+          <span class="js-rate mono-num"></span>
+          <span class="js-kind"></span>
+        </div>
+      </div>
+      <div class="device-actions">
+        <button class="icon-btn" data-act="edit" type="button" title="改名 / 备注">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 20h4l10-10-4-4L4 16v4z"/><path d="M13.5 6.5l4 4"/>
+          </svg>
+        </button>
+        <button class="icon-btn" data-act="del" type="button" title="删除这条记录" hidden>
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/>
+          </svg>
+        </button>
+        <button class="icon-btn danger" data-act="block" type="button" title="封禁 / 解封">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8">
+            <circle cx="12" cy="12" r="9"/><path d="M6 6l12 12"/>
+          </svg>
+        </button>
+      </div>
     </div>
-    <div class="device-actions">
-      <button class="icon-btn" data-act="edit" title="改名 / 备注">
-        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8">
-          <path d="M4 20h4l10-10-4-4L4 16v4z"/><path d="M13.5 6.5l4 4"/>
-        </svg>
-      </button>
-      <button class="icon-btn" data-act="del" title="删除这条记录" hidden>
-        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8">
-          <path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/>
-        </svg>
-      </button>
-      <button class="icon-btn danger" data-act="block" title="封禁 / 解封">
-        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8">
-          <circle cx="12" cy="12" r="9"/><path d="M6 6l12 12"/>
-        </svg>
-      </button>
+
+    <div class="device-meta-bar mono-text">
+      <span class="js-ip"></span>
+      <span class="js-mac"></span>
+      <span class="js-note"></span>
+      <span class="js-drops" hidden></span>
+      <button class="js-merge chip-link" type="button" hidden></button>
     </div>
-    <div class="limits">
-      <div class="limit-row">
+
+    <div class="limits-grid">
+      <div class="limit-cell">
         <span class="limit-label">下载</span>
         <input type="checkbox" class="switch mini" data-toggle="down" title="开启/关闭下载限速" />
-        <span class="num"><input type="number" min="0" step="0.5" inputmode="decimal" data-dir="down" placeholder="不限" /><em>Mbps</em></span>
+        <span class="num-input"><input type="number" min="0" step="0.5" inputmode="decimal" data-dir="down" placeholder="不限" /><em>M</em></span>
       </div>
-      <div class="limit-row">
+      <div class="limit-cell">
         <span class="limit-label">上传</span>
         <input type="checkbox" class="switch mini" data-toggle="up" title="开启/关闭上传限速" />
-        <span class="num"><input type="number" min="0" step="0.5" inputmode="decimal" data-dir="up" placeholder="不限" /><em>Mbps</em></span>
+        <span class="num-input"><input type="number" min="0" step="0.5" inputmode="decimal" data-dir="up" placeholder="不限" /><em>M</em></span>
       </div>
-      <label class="limit-row">
+      <label class="limit-cell limit-cell-prio">
         <span class="limit-label">优先级</span>
         <select data-role="prio">
-          <option value="1">P1 · 最高</option><option value="2">P2</option><option value="3">P3 · 默认</option>
-          <option value="4">P4</option><option value="5">P5 · 最低</option>
+          <option value="1">P1 · 最高</option>
+          <option value="2">P2</option>
+          <option value="3">P3 · 默认</option>
+          <option value="4">P4</option>
+          <option value="5">P5 · 最低</option>
         </select>
       </label>
     </div>`;
@@ -175,6 +247,7 @@ function createDeviceCard(c) {
       card.remove();
     }
   });
+
   const blockBtn = card.querySelector('[data-act="block"]');
   blockBtn.addEventListener('click', async () => {
     if (blockBtn.disabled) return;
@@ -289,13 +362,13 @@ function timeAgo(ts) {
 function deviceAvatarHtml(icon, name) {
   switch (icon) {
     case 'phone':
-      return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 18h2"/></svg>`;
+      return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 18h2"/></svg>`;
     case 'tablet':
-      return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M11 17h2"/></svg>`;
+      return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M11 17h2"/></svg>`;
     case 'laptop':
-      return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="11" rx="2"/><path d="M2 19h20"/></svg>`;
+      return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="11" rx="2"/><path d="M2 19h20"/></svg>`;
     case 'console':
-      return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="20" height="10" rx="4"/><path d="M7 10v4M5 12h4M16 11h.01M18 13h.01"/></svg>`;
+      return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="20" height="10" rx="4"/><path d="M7 10v4M5 12h4M16 11h.01M18 13h.01"/></svg>`;
     default:
       return (name || '?').slice(0, 1).toUpperCase();
   }
@@ -303,7 +376,7 @@ function deviceAvatarHtml(icon, name) {
 
 function updateDeviceCard(card, c) {
   const offline = c.online === false;
-  card.classList.toggle('blocked', c.blocked);
+  card.classList.toggle('blocked', Boolean(c.blocked));
   card.classList.toggle('offline', offline);
   const avatar = card.querySelector('.js-avatar');
   if (c.icon && c.icon !== 'device') {
@@ -320,31 +393,28 @@ function updateDeviceCard(card, c) {
   const pill = card.querySelector('.js-pill');
   pill.textContent = offline ? (c.blocked ? '已封禁 · 离线' : '离线') : c.blocked ? '已封禁' : '在线';
   pill.className = 'pill js-pill ' + (c.blocked ? 'off' : offline ? 'muted' : 'on');
-  card.querySelector('[data-act="block"]').classList.toggle('active', c.blocked);
+  card.querySelector('[data-act="block"]').classList.toggle('active', Boolean(c.blocked));
 
   const note = card.querySelector('.js-note');
-  note.textContent = c.note ? `备注：${c.note}` : '';
+  note.textContent = c.note ? `备注: ${c.note}` : '';
+  note.title = c.note || '';
 
-  // when blocking is active, show whether the data plane is actually dropping
   const dropEl = card.querySelector('.js-drops');
   if (dropEl) {
     const drops = Number(c.drops || 0);
     if (c.blocked) {
       dropEl.hidden = false;
       dropEl.textContent = drops > 0
-        ? `已拦截 ${drops.toLocaleString()} 个包`
+        ? `已拦截 ${drops.toLocaleString()} 包`
         : '尚未拦截到流量';
       dropEl.classList.toggle('warn-text', drops === 0);
     } else {
       dropEl.hidden = true;
     }
   }
-  note.title = c.note || '';
 
-  // a history entry can only be removed once the device is gone
   card.querySelector('[data-act="del"]').hidden = c.online !== false;
 
-  // a randomised MAC usually belongs to a device we already know
   const mergeBtn = card.querySelector('.js-merge');
   const sibling = findSibling(c);
   if (c.randomMac && sibling) {
@@ -362,7 +432,7 @@ function updateDeviceCard(card, c) {
     };
   } else if (c.mergedCount > 0) {
     mergeBtn.hidden = false;
-    mergeBtn.textContent = `＋${c.mergedCount} 个随机地址`;
+    mergeBtn.textContent = `+${c.mergedCount} 随机地址`;
     mergeBtn.title = '这些随机 MAC 共用本设备的限速和封禁';
     mergeBtn.onclick = async (e) => {
       e.stopPropagation();
@@ -378,9 +448,9 @@ function updateDeviceCard(card, c) {
 
   const rate = card.querySelector('.js-rate');
   if (offline) {
-    rate.textContent = c.lastSeen ? `最后在线 ${timeAgo(c.lastSeen)}` : '';
+    rate.textContent = c.lastSeen ? `最后在线 ${timeAgo(c.lastSeen)}` : '离线';
   } else {
-    rate.textContent = c.downBps !== undefined ? `↓ ${fmtRate(c.downBps)}  ↑ ${fmtRate(c.upBps)}` : '';
+    rate.textContent = c.downBps !== undefined ? `↓ ${fmtRate(c.downBps)} · ↑ ${fmtRate(c.upBps)}` : '在线';
   }
 
   const down = card.querySelector('[data-dir="down"]');
@@ -389,7 +459,6 @@ function updateDeviceCard(card, c) {
   const downT = card.querySelector('[data-toggle="down"]');
   const upT = card.querySelector('[data-toggle="up"]');
 
-  // ignore the echo of an in-flight change so the switch does not flicker
   const pending = Number(card.dataset.pendingUntil || 0) > Date.now();
   if (!pending) {
     if (document.activeElement !== down) down.value = c.downMbps || '';
@@ -402,15 +471,26 @@ function updateDeviceCard(card, c) {
 
 function createBlackCard(c) {
   const card = document.createElement('div');
-  card.className = 'device blackrow';
+  card.className = 'device-card black-card';
   card.dataset.mac = c.mac;
   card.innerHTML = `
-    <div class="avatar js-avatar">·</div>
-    <div class="device-main">
-      <div class="device-name"><span class="js-name">—</span><span class="pill off">已封禁</span></div>
-      <div class="device-meta"><span class="js-ip"></span><span class="js-mac"></span><span class="js-seen"></span></div>
+    <div class="device-top" style="flex:1">
+      <div class="avatar js-avatar">·</div>
+      <div class="device-id">
+        <div class="device-name-row">
+          <span class="js-name">—</span>
+          <span class="pill off">已封禁</span>
+        </div>
+        <div class="device-sub mono-text">
+          <span class="js-ip"></span>
+          <span class="js-mac"></span>
+          <span class="js-seen"></span>
+        </div>
+      </div>
     </div>
-    <div class="device-actions"><button class="ghost-btn small" data-act="unblock">解封</button></div>`;
+    <div class="device-actions">
+      <button class="ghost-btn small" data-act="unblock" type="button">解封</button>
+    </div>`;
 
   const unblockBtn = card.querySelector('[data-act="unblock"]');
   unblockBtn.addEventListener('click', async () => {
@@ -461,7 +541,7 @@ function updateBlackCard(card, c) {
     : '在线';
   if (c.online !== false) {
     const drops = Number(c.drops || 0);
-    text += drops > 0 ? ` · 已拦截 ${drops.toLocaleString()} 个包` : ' · 尚未拦截到流量';
+    text += drops > 0 ? ` · 已拦截 ${drops.toLocaleString()} 包` : ' · 尚未拦截到流量';
   }
   seen.textContent = text;
 }
@@ -493,14 +573,9 @@ function findSibling(c) {
 }
 
 function renderDevices(all) {
-  // randomised MACs merged into a real device are shown on that card instead
   const mergedBy = {};
   for (const c of all) if (c.aliasTo) mergedBy[c.aliasTo] = (mergedBy[c.aliasTo] || 0) + 1;
   const list = all.filter((c) => !c.aliasTo).map((c) => ({ ...c, mergedCount: mergedBy[c.mac] || 0 }));
-
-  // a blocked device is still connected to the hotspot, only its internet access
-  // is cut, so it stays on its own card - otherwise the block icon would vanish
-  // instead of switching state
   const blocked = list.filter((c) => c.blocked);
 
   const onlineCount = list.filter((c) => c.online !== false).length;
@@ -527,7 +602,7 @@ function openDeviceDialog(mac) {
   editingMac = mac;
   el.dAlias.value = c.alias || '';
   el.dNote.value = c.note || '';
-  el.dHint.textContent = `${c.kind || '未知设备'} · ${c.ip} · ${c.mac.toUpperCase()}`;
+  el.dHint.textContent = `${c.kind || '未知设备'} · ${c.ip || '—'} · ${c.mac.toUpperCase()}`;
   el.deviceDialog.showModal();
 }
 
@@ -547,10 +622,11 @@ $('#deviceForm').addEventListener('submit', async (e) => {
 
 function renderChart(history) {
   const canvas = el.chart;
+  if (!canvas) return;
   const dpr = window.devicePixelRatio || 1;
-  const w = canvas.clientWidth;
-  const h = 72;
-  if (canvas.width !== Math.round(w * dpr)) {
+  const w = canvas.clientWidth || 300;
+  const h = 84;
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
     canvas.width = Math.round(w * dpr);
     canvas.height = Math.round(h * dpr);
   }
@@ -558,33 +634,58 @@ function renderChart(history) {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
 
+  const dark = document.documentElement.dataset.theme === 'dark';
+  const gridColor = dark ? 'rgba(255,255,255,0.06)' : 'rgba(16,24,40,0.06)';
+  const downStroke = dark ? '#3B82F6' : '#2563EB';
+  const downFill = dark ? 'rgba(59,130,246,0.14)' : 'rgba(37,99,235,0.10)';
+  const upStroke = dark ? '#14B8A6' : '#0D9488';
+  const upFill = dark ? 'rgba(20,184,166,0.12)' : 'rgba(13,148,136,0.08)';
+
+  // subtle horizontal grid lines
+  ctx.strokeStyle = gridColor;
+  ctx.lineWidth = 1;
+  for (const frac of [0.33, 0.66]) {
+    const gy = Math.round(h * frac) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(0, gy);
+    ctx.lineTo(w, gy);
+    ctx.stroke();
+  }
+
   const data = history || [];
+  if (data.length < 2) return;
   const max = Math.max(1024, ...data.map((d) => Math.max(d.inBps, d.outBps)));
 
-  const line = (key, color) => {
-    if (data.length < 2) return;
+  const drawSeries = (key, stroke, fill) => {
     ctx.beginPath();
     data.forEach((d, i) => {
       const x = (i / (data.length - 1)) * w;
-      const y = h - (d[key] / max) * (h - 6) - 3;
+      const y = h - (d[key] / max) * (h - 10) - 4;
       i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
     });
-    ctx.strokeStyle = color;
+    ctx.strokeStyle = stroke;
     ctx.lineWidth = 2;
     ctx.lineJoin = 'round';
     ctx.stroke();
+
+    ctx.lineTo(w, h);
+    ctx.lineTo(0, h);
+    ctx.closePath();
+    ctx.fillStyle = fill;
+    ctx.fill();
   };
 
-  line('inBps', '#5b8cff');
-  line('outBps', '#35d07f');
+  drawSeries('inBps', downStroke, downFill);
+  drawSeries('outBps', upStroke, upFill);
 }
 
 function renderLogs(logs) {
-  el.log.textContent = (logs || [])
-    .slice(-40)
+  const items = (logs || []).slice(-50);
+  if (el.logCount) el.logCount.textContent = String(items.length);
+  el.log.textContent = items
     .map((l) => `[${new Date(l.t).toLocaleTimeString('zh-CN', { hour12: false })}] ${l.message}`)
     .join('\n');
-  el.log.scrollTop = el.log.scrollHeight;
+  if (!el.logPanel.hidden) el.log.scrollTop = el.log.scrollHeight;
 }
 
 // ---------------- render ----------------
@@ -598,7 +699,9 @@ function render(s) {
   el.statusText.textContent = busy ? '处理中…' : on ? '热点运行中' : '热点已关闭';
   el.ssidTitle.textContent = s.ssid || s.config?.ssid || '未设置';
   el.methodText.textContent = on
-    ? `通过 ${s.method === 'winrt' ? '系统热点' : '承载网络'} 共享 · 上行 ${s.uplinkNic?.name || '—'}`
+    ? (s.method === 'offline_ap'
+        ? '离线热点 · Wi-Fi Direct 本地共享（未联网）'
+        : `通过 ${s.method === 'winrt' ? '系统热点' : '承载网络'} 共享 · 上行 ${s.uplinkNic?.name || '—'}`)
     : '开启后，设备连接即可上网';
 
   el.powerBtn.setAttribute('aria-pressed', String(on));
@@ -607,9 +710,11 @@ function render(s) {
   document.body.classList.toggle('hotspot-on', on);
 
   el.kvSsid.textContent = s.config?.ssid || '—';
-  el.kvPass.textContent = s.config?.password ? '•'.repeat(Math.min(12, s.config.password.length)) : '—';
+  renderPassword();
   el.kvBand.textContent = BAND_LABEL[s.config?.band] || '自动';
-  el.kvUplink.textContent = s.uplinkNic ? `${s.uplinkNic.name} · ${s.uplinkNic.ipv4?.[0] || ''}` : '—';
+  el.kvUplink.textContent = s.uplinkNic?.name
+    ? `${s.uplinkNic.name}${s.uplinkNic.ipv4?.[0] ? ' · ' + s.uplinkNic.ipv4[0] : ''}`
+    : '—';
 
   el.rateDown.textContent = fmtRate(s.traffic?.inBps);
   el.rateUp.textContent = fmtRate(s.traffic?.outBps);
@@ -629,18 +734,21 @@ function render(s) {
   el.tIpv6.checked = s.config?.stealth?.ipv6 ?? false;
   el.tMcast.checked = s.config?.stealth?.multicast ?? false;
   el.tTtl.checked = Boolean(s.config?.stealth?.ttl);
+  if (el.tOfflineHotspot && !el.tOfflineHotspot.disabled) {
+    el.tOfflineHotspot.checked = s.config?.offlineHotspot !== false;
+  }
 
   const ttlState = s.stealth?.ttl || 'missing';
   paintDataPlane(Boolean(s.dataplane));
   const av = $('#appVer');
   if (av && s.appVersion) av.textContent = s.appVersion;
+  if (el.topVer && s.appVersion) el.topVer.textContent = s.appVersion;
   if (el.permState) el.permState.textContent = s.admin ? '管理员' : '普通用户';
   if (el.ttlTag) {
     el.ttlTag.textContent = ttlState === 'active' ? '运行中' : ttlState === 'ready' ? '已就绪' : '未安装';
-    el.ttlTag.style.opacity = ttlState === 'missing' ? '0.5' : '1';
+    el.ttlTag.className = 'badge ' + (ttlState === 'active' ? 'badge-ok' : ttlState === 'ready' ? 'badge-soft' : 'badge-warn');
   }
 
-  // the data plane is what actually blocks / shapes traffic, so it must be visible
   if (el.dpBadge) {
     el.dpBadge.hidden = !on;
     if (ttlState === 'active') {
@@ -693,6 +801,7 @@ el.themeBtn.addEventListener('click', () => {
   const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
   document.documentElement.dataset.theme = next;
   try { localStorage.setItem('rw-theme', next); } catch {}
+  if (status) renderChart(status.traffic?.history);
 });
 
 el.restartBtn.addEventListener('click', async () => {
@@ -871,10 +980,33 @@ async function loadAutoHotspot() {
     const r = await api('/api/config');
     if (r.ok && r.data) {
       el.tAutoHotspot.checked = Boolean(r.data.autoHotspot);
+      if (el.tOfflineHotspot) el.tOfflineHotspot.checked = r.data.offlineHotspot !== false;
       updateBehaviorText();
     }
   } catch {}
 }
+
+el.tOfflineHotspot?.addEventListener('change', async () => {
+  const want = el.tOfflineHotspot.checked;
+  el.tOfflineHotspot.disabled = true;
+  try {
+    const r = await api('/api/config', {
+      method: 'POST',
+      body: JSON.stringify({ offlineHotspot: want }),
+    });
+    if (!r.ok) {
+      el.tOfflineHotspot.checked = !want;
+      toast(r.error || '设置失败', true);
+    } else {
+      toast(want ? '已开启：未联网也能开启热点' : '已关闭：仅在联网时允许开启热点');
+    }
+  } catch (e) {
+    el.tOfflineHotspot.checked = !want;
+    toast(e.message, true);
+  } finally {
+    el.tOfflineHotspot.disabled = false;
+  }
+});
 
 el.tAutoHotspot.addEventListener('change', async () => {
   const want = el.tAutoHotspot.checked;
@@ -946,8 +1078,6 @@ el.doctorCopy?.addEventListener('click', async () => {
   }
 });
 
-// runtime facts shown in the settings card
-// the data plane enforces blocking and shaping; show whether it is actually up
 function paintDataPlane(up) {
   const dp = $('#dpState');
   if (!dp) return;
@@ -1011,11 +1141,6 @@ $('#quitBtn').addEventListener('click', async () => {
   setTimeout(() => window.close(), 600);
 });
 
-// live updates
-// the server sends the same envelope as /api/status: { ok, data: {...} }. The old
-// handler tested `s.ts`, which lives at s.data.ts, so render() was never called
-// and the page stayed frozen at whatever the first poll returned - a device that
-// connected afterwards never appeared.
 const es = new EventSource('/api/events');
 es.onmessage = (ev) => {
   try {

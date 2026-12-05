@@ -258,6 +258,7 @@ typedef struct {
     char band[8];
     int autoStart;
     int autoHotspot;      /* start the hotspot automatically after boot */
+    int offlineHotspot;   /* allow starting local hotspot without internet */
     int totalMbps;
     int hostPrio;
     int st_ipv6, st_mcast, st_ttl;
@@ -469,6 +470,7 @@ static void cfg_load(void)
     lstrcpynA(S.cfg.ssid, "Kwifi", sizeof(S.cfg.ssid));
     lstrcpynA(S.cfg.password, "redianwifi", sizeof(S.cfg.password));
     lstrcpynA(S.cfg.band, "auto", sizeof(S.cfg.band));
+    S.cfg.offlineHotspot = 1;
     S.cfg.hostPrio = 3;
     S.cfg.st_ipv6 = 1;
     S.cfg.st_mcast = 1;
@@ -489,6 +491,7 @@ static void cfg_load(void)
         j_get_str(buf, "band", S.cfg.band, sizeof(S.cfg.band));
         S.cfg.autoStart = j_get_bool(buf, "autoStart", 0);
         S.cfg.autoHotspot = j_get_bool(buf, "autoHotspot", 0);
+        S.cfg.offlineHotspot = j_get_bool(buf, "offlineHotspot", 1);
         S.cfg.totalMbps = j_get_int(buf, "totalMbps", 0);
         S.cfg.hostPrio = j_get_int(buf, "hostPrio", 3);
         char stealth[512];
@@ -510,9 +513,11 @@ static void cfg_save(void)
     sb_puts(&b, "{\"ssid\":"); sb_json_str(&b, S.cfg.ssid);
     sb_puts(&b, ",\"password\":"); sb_json_str(&b, S.cfg.password);
     sb_puts(&b, ",\"band\":"); sb_json_str(&b, S.cfg.band);
-    sb_putf(&b, ",\"autoStart\":%s,\"autoHotspot\":%s,\"totalMbps\":%d,\"hostPrio\":%d",
+    sb_putf(&b, ",\"autoStart\":%s,\"autoHotspot\":%s,\"offlineHotspot\":%s,\"totalMbps\":%d,\"hostPrio\":%d",
             S.cfg.autoStart ? "true" : "false",
-            S.cfg.autoHotspot ? "true" : "false", S.cfg.totalMbps, S.cfg.hostPrio);
+            S.cfg.autoHotspot ? "true" : "false",
+            S.cfg.offlineHotspot ? "true" : "false",
+            S.cfg.totalMbps, S.cfg.hostPrio);
     sb_putf(&b, ",\"stealth\":{\"ipv6\":%s,\"multicast\":%s,\"ttl\":%s}}",
             S.cfg.st_ipv6 ? "true" : "false",
             S.cfg.st_mcast ? "true" : "false",
@@ -1342,9 +1347,11 @@ static void build_status(sb *b)
     sb_puts(b, ",\"config\":{\"ssid\":"); sb_json_str(b, S.cfg.ssid);
     sb_puts(b, ",\"password\":"); sb_json_str(b, S.cfg.password);
     sb_puts(b, ",\"band\":"); sb_json_str(b, S.cfg.band);
-    sb_putf(b, ",\"autoStart\":%s,\"autoHotspot\":%s,\"totalMbps\":%d,\"hostPrio\":%d",
+    sb_putf(b, ",\"autoStart\":%s,\"autoHotspot\":%s,\"offlineHotspot\":%s,\"totalMbps\":%d,\"hostPrio\":%d",
             S.cfg.autoStart ? "true" : "false",
-            S.cfg.autoHotspot ? "true" : "false", S.cfg.totalMbps, S.cfg.hostPrio);
+            S.cfg.autoHotspot ? "true" : "false",
+            S.cfg.offlineHotspot ? "true" : "false",
+            S.cfg.totalMbps, S.cfg.hostPrio);
     sb_puts(b, ",\"stealth\":{\"ipv6\":");
     sb_puts(b, S.cfg.st_ipv6 ? "true" : "false");
     sb_puts(b, ",\"multicast\":");
@@ -1468,6 +1475,7 @@ static void api_config(SOCKET s, const char *body)
         j_get_str(body, "band", v, sizeof(v));
         if (v[0]) lstrcpynA(S.cfg.band, v, sizeof(S.cfg.band));
         if (j_find(body, "autoHotspot", NULL)) S.cfg.autoHotspot = j_get_bool(body, "autoHotspot", 0);
+        if (j_find(body, "offlineHotspot", NULL)) S.cfg.offlineHotspot = j_get_bool(body, "offlineHotspot", 1);
         cfg_save();
     }
     sb b;
@@ -1475,13 +1483,16 @@ static void api_config(SOCKET s, const char *body)
     sb_puts(&b, "{\"ok\":true,\"data\":{\"ssid\":"); sb_json_str(&b, S.cfg.ssid);
     sb_puts(&b, ",\"password\":"); sb_json_str(&b, S.cfg.password);
     sb_puts(&b, ",\"band\":"); sb_json_str(&b, S.cfg.band);
-    sb_putf(&b, ",\"autoStart\":%s,\"autoHotspot\":%s,\"totalMbps\":%d,\"hostPrio\":%d,\"stealth\":{\"ipv6\":%s,\"multicast\":%s,\"ttl\":%s}}}",
+    sb_putf(&b, ",\"autoStart\":%s,\"autoHotspot\":%s,\"offlineHotspot\":%s,\"totalMbps\":%d,\"hostPrio\":%d,\"stealth\":{\"ipv6\":%s,\"multicast\":%s,\"ttl\":%s}}}",
             S.cfg.autoStart ? "true" : "false",
-            S.cfg.autoHotspot ? "true" : "false", S.cfg.totalMbps, S.cfg.hostPrio,
+            S.cfg.autoHotspot ? "true" : "false",
+            S.cfg.offlineHotspot ? "true" : "false",
+            S.cfg.totalMbps, S.cfg.hostPrio,
             S.cfg.st_ipv6 ? "true" : "false", S.cfg.st_mcast ? "true" : "false",
             S.cfg.st_ttl ? "true" : "false");
     http_json(s, 200, b.p);
     sb_free(&b);
+    if (body && *body == '{') broadcast_status();
 }
 
 /* pass the PowerShell JSON envelope through unchanged */
@@ -1520,8 +1531,8 @@ static void api_hotspot(SOCKET s, const char *body)
     j_get_str(body, "password", v, sizeof(v)); if (v[0]) lstrcpynA(pass, v, sizeof(pass));
     if (v[0]) { lstrcpynA(S.cfg.ssid, ssid, sizeof(S.cfg.ssid)); cfg_save(); }
 
-    _snprintf(args, sizeof(args), "-Action start -Ssid \"%s\" -Password \"%s\" -Band \"%s\"",
-              ssid, pass, band);
+    _snprintf(args, sizeof(args), "-Action start -Ssid \"%s\" -Password \"%s\" -Band \"%s\" -OfflineHotspot %s",
+              ssid, pass, band, S.cfg.offlineHotspot ? "on" : "off");
     ps_passthrough(s, args, 0, 120000);
     log_add(0, "热点已启动");
 
@@ -1917,8 +1928,8 @@ static void handle_request(SOCKET s)
         helper_stop();
         Sleep(1500);
         char args[512];
-        _snprintf(args, sizeof(args), "-Action start -Ssid \"%s\" -Password \"%s\" -Band \"%s\"",
-                  S.cfg.ssid, S.cfg.password, S.cfg.band);
+        _snprintf(args, sizeof(args), "-Action start -Ssid \"%s\" -Password \"%s\" -Band \"%s\" -OfflineHotspot %s",
+                  S.cfg.ssid, S.cfg.password, S.cfg.band, S.cfg.offlineHotspot ? "on" : "off");
         ps_passthrough(s, args, 0, 120000);
         log_add(0, "热点已重启");
         poll_once(1);
@@ -2032,8 +2043,8 @@ static DWORD WINAPI auto_hotspot_thread(LPVOID param)
 
         char args[512];
         _snprintf(args, sizeof(args),
-                  "-Action start -Ssid \"%s\" -Password \"%s\" -Band \"%s\"",
-                  S.cfg.ssid, S.cfg.password, S.cfg.band);
+                  "-Action start -Ssid \"%s\" -Password \"%s\" -Band \"%s\" -OfflineHotspot %s",
+                  S.cfg.ssid, S.cfg.password, S.cfg.band, S.cfg.offlineHotspot ? "on" : "off");
         job_t *j = ps_run(args, 0, 120000);
         int ok = 0;
         if (j && j->out) ok = strstr(j->out, "\"ok\":true") != NULL;

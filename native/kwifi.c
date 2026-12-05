@@ -621,19 +621,24 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
 /* ---------------- single instance & version check ---------------- */
 
-static void warn_version_mismatch(void)
+/* Returns:
+ *   0 = same version or no health response
+ *   1 = older/different version running, user agreed to shut it down and take over
+ *   2 = older/different version running, user declined
+ */
+static int warn_version_mismatch(void)
 {
     char body[1024] = {0};
-    if (!http_call(L"GET", L"/api/health", NULL, body, sizeof(body))) return;
+    if (!http_call(L"GET", L"/api/health", NULL, body, sizeof(body))) return 0;
 
     char *p = strstr(body, "\"app\":\"");
-    if (!p) return;
+    if (!p) return 0;
     p += 7;
     char running[64] = {0};
     int i = 0;
     while (*p && *p != '"' && i < 63) running[i++] = *p++;
 
-    if (_stricmp(running, APP_VERSION) == 0) return;
+    if (_stricmp(running, APP_VERSION) == 0) return 0;
 
     wchar_t wrunning[64] = {0};
     wchar_t mine[64] = {0};
@@ -642,12 +647,16 @@ static void warn_version_mismatch(void)
 
     wchar_t msg[1024];
     _snwprintf(msg, 1024,
-               L"已经有一个旧版本在运行（%ls），当前程序是 %ls。\n\n"
-               L"旧窗口里显示的仍然是旧界面，改动不会生效。\n"
-               L"请先在托盘右键「退出」（或用任务管理器结束 kwifi.exe），"
-               L"再重新启动这个版本。\n",
+               L"检测到后台正在运行另一版本（%ls），当前启动的是 %ls。\n\n"
+               L"是否立即关闭后台旧版本并切换到新版本？\n"
+               L"（切换期间不会主动断开热点，可随时在新界面继续管理）",
                wrunning, mine);
-    MessageBoxW(NULL, msg, APP_TITLE, MB_ICONWARNING | MB_OK);
+    int ans = MessageBoxW(NULL, msg, APP_TITLE, MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON1);
+    if (ans == IDYES) {
+        http_call(L"POST", L"/api/quit", "{\"stopHotspot\":false}", NULL, 0);
+        return 1;
+    }
+    return 2;
 }
 
 static void mutex_name(wchar_t *out, size_t cch)
@@ -662,6 +671,7 @@ static BOOL already_running(BOOL tray_only, BOOL takeover)
     mutex_name(mname, 64);
 
     int attempts = takeover ? 50 : 1;
+    BOOL promptedMismatch = FALSE;
     for (int i = 0; i < attempts; i++) {
         HANDLE mutex = CreateMutexW(NULL, TRUE, mname);
         DWORD err = GetLastError();
@@ -672,20 +682,43 @@ static BOOL already_running(BOOL tray_only, BOOL takeover)
         }
         if (mutex) CloseHandle(mutex);
 
+        if (!tray_only && !promptedMismatch) {
+            promptedMismatch = TRUE;
+            int mm = warn_version_mismatch();
+            if (mm == 1) {
+                /* Wait up to 5s for the old instance to release the mutex and exit */
+                attempts = i + 50;
+                Sleep(100);
+                continue;
+            }
+            if (mm == 2) {
+                return TRUE;
+            }
+        }
+
         if (takeover && i + 1 < attempts) {
             Sleep(100);
             continue;
         }
+        if (attempts > 1 && i + 1 < attempts) {
+            Sleep(100);
+            continue;
+        }
 
-        /* Either ERROR_ALREADY_EXISTS or ERROR_ACCESS_DENIED (elevated owner) */
+        /* Same version already running: ask it to show UI */
         if (!tray_only) {
-            warn_version_mismatch();
             if (!http_call(L"POST", L"/api/ui/show", "{}", NULL, 0)) {
                 HWND existing = FindWindowW(L"KwifiTrayWnd", NULL);
                 if (existing) PostMessageW(existing, WM_APP_SHOW_UI, 0, 0);
             }
         }
         return TRUE;
+    }
+    if (!tray_only) {
+        MessageBoxW(NULL,
+                    L"旧版本未能及时退出（可能是以管理员权限在后台运行）。\n\n"
+                    L"请在右下角托盘右键「退出」，或以管理员身份运行本程序后重试。",
+                    APP_TITLE, MB_ICONWARNING | MB_OK);
     }
     return TRUE;
 }

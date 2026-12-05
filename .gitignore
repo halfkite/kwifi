@@ -33,3 +33,11 @@
 # local per-build archive
 /builds/
 /native/version.h
+
+
+# Android build outputs & local config
+android/local.properties
+android/.gradle/
+android/build/
+android/app/build/
+*.apk

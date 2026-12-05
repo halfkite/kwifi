@@ -2,20 +2,9 @@ name: release
 
 # Push a tag to publish a release.
 #
-# Assets are just the one executable, named with its version, e.g.
-# kwifi-0.6.0.exe. GitHub adds the source archives automatically.
-#
+# Assets: kwifi-<version>.exe (Windows) and kwifi-<version>.apk (Android).
 # If the SignPath variables below are configured, the exe is signed first;
 # otherwise it is published unsigned (still fully functional).
-#
-# Configuration (Settings → Secrets and variables → Actions):
-#   secret   SIGNPATH_API_TOKEN
-#   variable SIGNPATH_ORGANIZATION_ID
-#   variable SIGNPATH_PROJECT_SLUG
-#   variable SIGNPATH_SIGNING_POLICY_SLUG
-#   variable SIGNPATH_ARTIFACT_CONFIGURATION_SLUG
-#
-# See docs/SIGNING.md.
 
 on:
   push:
@@ -26,7 +15,57 @@ permissions:
   contents: write
 
 jobs:
+  android:
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      apk_name: ${{ steps.pack.outputs.asset }}
+      apk_size: ${{ steps.pack.outputs.size }}
+      apk_sha256: ${{ steps.pack.outputs.sha256 }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Test & Build Android Release APK
+        run: |
+          chmod +x android/gradlew
+          cd android
+          ./gradlew testReleaseUnitTest assembleRelease
+
+      - name: Stage APK
+        id: pack
+        run: |
+          tag='${{ github.ref_name }}'
+          v="${tag#v}"
+          if [ -z "$v" ] || [ "$v" = "main" ]; then
+            v=$(tr -d '[:space:]' < VERSION)
+          fi
+          name="kwifi-${v}.apk"
+          mkdir -p android-release
+          cp android/app/build/outputs/apk/release/app-release.apk "android-release/${name}"
+          size=$(stat -c%s "android-release/${name}")
+          hash=$(sha256sum "android-release/${name}" | awk '{print $1}')
+          echo "asset=${name}" >> "$GITHUB_OUTPUT"
+          echo "size=${size}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${hash}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kwifi-android-apk
+          path: android-release/*.apk
+          if-no-files-found: error
+
   release:
+    needs: android
     if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     defaults:
@@ -62,7 +101,7 @@ jobs:
           Add-Content $env:GITHUB_PATH $dir.FullName
           & (Join-Path $dir.FullName 'zig.exe') version
 
-      - name: Build
+      - name: Build Windows
         run: |
           $ErrorActionPreference = 'Stop'
           $v = '${{ steps.ver.outputs.version }}'
@@ -104,6 +143,12 @@ jobs:
           wait-for-completion: true
           output-artifact-directory: signed
 
+      - name: Download Android APK
+        uses: actions/download-artifact@v4
+        with:
+          name: kwifi-android-apk
+          path: release
+
       - name: Collect
         id: collect
         run: |
@@ -131,8 +176,6 @@ jobs:
           "signature=$sig" >> $env:GITHUB_OUTPUT
           "sha256=$hash" >> $env:GITHUB_OUTPUT
           "size=$size" >> $env:GITHUB_OUTPUT
-          Write-Host "signature: $sig"
-          Write-Host "sha256   : $hash"
 
       - name: Publish
         env:
@@ -141,34 +184,42 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $tag = '${{ github.ref_name }}'
           $v = '${{ steps.ver.outputs.version }}'
-          $file = "release\kwifi-$v.exe"
-          $size = '${{ steps.collect.outputs.size }}'
-          $hash = '${{ steps.collect.outputs.sha256 }}'
-          $sig  = '${{ steps.collect.outputs.signature }}'
+          $exeFile = "release\kwifi-$v.exe"
+          $apkName = '${{ needs.android.outputs.apk_name }}'
+          $apkFile = "release\$apkName"
+          $exeSize = '${{ steps.collect.outputs.size }}'
+          $exeHash = '${{ steps.collect.outputs.sha256 }}'
+          $sig     = '${{ steps.collect.outputs.signature }}'
+          $apkSize = '${{ needs.android.outputs.apk_size }}'
+          $apkHash = '${{ needs.android.outputs.apk_sha256 }}'
+
+          $changelogBody = ''
+          if (Test-Path CHANGELOG.md) {
+            $rawCl = Get-Content CHANGELOG.md -Raw -Encoding UTF8
+            $escV = [regex]::Escape($v)
+            if ($rawCl -match "(?ms)^## v$escV\b[^\r\n]*\r?\n(.*?)(?=^\s*---\s*$|^## v|\z)") {
+              $changelogBody = $Matches[1].Trim()
+            }
+          }
 
           $notes = @"
-          Windows 热点控制台（v$v），单个可执行文件，无需安装任何运行时。
+kwifi v$v（Windows + Android 双端极简版）。
 
-          | | |
-          |---|---|
-          | 文件 | ``kwifi-$v.exe`` |
-          | 大小 | $size 字节 |
-          | SHA-256 | ``$hash`` |
-          | 签名 | $sig |
+| 平台 | 文件 | 大小 | SHA-256 | 签名 |
+|---|---|---|---|---|
+| Windows | ``kwifi-$v.exe`` | $exeSize 字节 | ``$exeHash`` | $sig |
+| Android | ``$apkName`` | $apkSize 字节 | ``$apkHash`` | Release |
+"@
+          if ($changelogBody) {
+            $notes += "`n`n$changelogBody"
+          }
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          Set-Content -Path $notesFile -Value $notes -Encoding UTF8
+          gh release create $tag --title "kwifi $tag" --notes-file $notesFile $exeFile $apkFile
 
-          **使用说明**：
-          - 下载后放到任意目录双击运行；配置与日志保存在 ``%LOCALAPPDATA%\Kwifi\data``。
-          - 控制热点、限速与封禁需要管理员权限，点击界面顶部「授予管理员权限」并在 UAC 弹窗点「是」。
-          - 在「程序设置」开启 **开机自启（免确认）** 后，首次授权一次即注册计划任务，此后每次开机直接静默以管理员驻留托盘（**0 次确认**），并自动清理旧版自启残留。
-
-          未签名的版本 Windows 会显示「未知发布者」，可用上面的 SHA-256 核对文件完整性。
-          "@
-          gh release create $tag --title "kwifi $tag" --notes $notes $file
       - name: Upload signed build
         if: ${{ steps.collect.outputs.signature == 'Valid' }}
         uses: actions/upload-artifact@v4
         with:
           name: kwifi-signed
           path: release/*.exe
-
-
